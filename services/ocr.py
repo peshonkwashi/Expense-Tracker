@@ -125,8 +125,25 @@ PRICE_PATTERN = re.compile(r'\d[\d,]*\.\d{2}')
 # A quantity just before the unit price: "2", "2 x", "2x", "2 @", "2 *".
 TRAILING_QUANTITY = re.compile(r'(?:^|\s)(\d{1,2})\s*[xX@*]?\s*$')
 
-# Currency markers left at the end of a name, e.g. "Bread K" or "Milk ZMW".
-TRAILING_CURRENCY = re.compile(r'\s+(?:K|ZMW|ZK)$', re.IGNORECASE)
+# Currency markers left at the end of a name, e.g. "Bread K", "Milk ZMW", or the
+# "US" of "US$4.99" on a foreign receipt ("Google One by Google LLC US").
+_CURRENCY_TOKENS = r'(?:K|ZMW|ZK|US|USD|EUR|GBP|ZAR)'
+TRAILING_CURRENCY = re.compile(rf'\s+{_CURRENCY_TOKENS}$', re.IGNORECASE)
+# A "name" that is nothing but a currency marker ("ZK 475.00"): the real name
+# is usually on the line above (name cell and price cell on separate lines).
+CURRENCY_ONLY = re.compile(rf'^{_CURRENCY_TOKENS}$', re.IGNORECASE)
+# A "name" that is only a quantity tag ("x1", "2x", "x 3"): the subtotal cell of
+# a row whose name was on an earlier line. Counting it would add the row twice.
+QUANTITY_ONLY = re.compile(r'^(?:[x×]\s*\d{1,3}|\d{1,3}\s*[x×])$', re.IGNORECASE)
+
+# "Qty 1 $20.00": quantity and line price under an item name.
+QTY_PRICE_LINE = re.compile(r'^(?:qty|quantity)\s*:?\s*(\d{1,3})\b(.*)$', re.IGNORECASE)
+
+# Tax or fee lines. Skipped as items (on a VAT-inclusive receipt the tax is
+# already inside the item prices), but used to reconcile a receipt whose tax is
+# added on top, e.g. "Tax: US$0.80 / Total: US$5.79".
+TAX_LINE = re.compile(
+    r'\b(tax|vat|gst|levy|service\s+charge|fees?)\b', re.IGNORECASE)
 
 MAX_PLAUSIBLE_PRICE = 100000.0
 MAX_QUANTITY = 99
@@ -171,8 +188,9 @@ def _parse_item_line(line):
     if quantity > 1:
         name = TRAILING_QUANTITY.sub('', name)
     name = _clean_name(name)
-    if len(name) < 2 or not re.search(r'[A-Za-z]', name):
-        return None  # a bare number or price line, not a named item
+    if (len(name) < 2 or not re.search(r'[A-Za-z]', name)
+            or CURRENCY_ONLY.match(name) or QUANTITY_ONLY.match(name)):
+        return None  # a bare number, price, currency or quantity line, not an item
     return {'name': name[:60], 'price': round(price, 2), 'quantity': quantity}
 
 
@@ -187,17 +205,82 @@ def parse_receipt_text(text):
       * total/tax/payment and header/footer lines are skipped, so the items do
         not double-count the receipt total,
       * the item name is the text before the price with stray OCR glyphs and
-        currency markers removed.
+        currency markers removed,
+      * a price line with no name of its own ("ZK 475.00") takes its name from
+        the text line just above it, as in a two-column HTML receipt.
     """
     items = []
+    pending_name = None  # last name-only line, for a price line below it
     for raw in (text or '').splitlines():
         line = raw.strip()
-        if not line or NON_ITEM_KEYWORDS.search(line):
+        if not line:
+            continue
+        # Stripe/Paddle-style receipts put the quantity and price on the line
+        # under the item name: "Claude Pro" / "Qty 1 $20.00". "Qty" is a
+        # non-item word, so this is handled before that check.
+        qty = QTY_PRICE_LINE.match(line)
+        if qty and pending_name and PRICE_PATTERN.search(qty.group(2)):
+            item = _parse_item_line(f'{pending_name} {qty.group(2)}')
+            if item:
+                item['quantity'] = max(1, min(int(qty.group(1)), MAX_QUANTITY))
+                items.append(item)
+                pending_name = None
+                continue
+        if NON_ITEM_KEYWORDS.search(line):
+            pending_name = None
             continue
         item = _parse_item_line(line)
+        if item is None and pending_name and PRICE_PATTERN.search(line):
+            item = _parse_item_line(f'{pending_name} {line}')
         if item:
             items.append(item)
+            pending_name = None
+        elif not PRICE_PATTERN.search(line) and re.search(r'[A-Za-z]{2}', line):
+            pending_name = line
     return items
+
+
+def tax_lines(text, items, total):
+    """Tax/fee lines to add as items when the tax is charged on top.
+
+    Returns the tax lines only when they exactly close the gap between the
+    items and the printed total, e.g. US$4.99 item + US$0.80 tax = US$5.79. On
+    a VAT-inclusive receipt the items already reach the total, so nothing is
+    added and the tax is not counted twice.
+    """
+    if total is None or not items:
+        return []
+    gap = round(total - sum(i['price'] for i in items), 2)
+    if gap <= 0.01:
+        return []
+    found = []
+    for raw in (text or '').splitlines():
+        line = raw.strip()
+        if not TAX_LINE.search(line):
+            continue
+        if TOTAL_LINE.search(line) and not NOT_TOTAL_LINE.search(line):
+            continue  # the grand total itself
+        prices = list(PRICE_PATTERN.finditer(line))
+        if not prices:
+            continue
+        amount = _to_amount(prices[-1].group())
+        if not amount or amount <= 0:
+            continue
+        label = _clean_name(line[:prices[-1].start()]) or 'Tax'
+        found.append({'name': label[:60], 'price': round(amount, 2), 'quantity': 1})
+    if found and abs(sum(f['price'] for f in found) - gap) <= 0.01:
+        return found
+    for line in found:  # a single tax/fee line that alone explains the gap
+        if abs(line['price'] - gap) <= 0.01:
+            return [line]
+    return []
+
+
+def build_scan(text):
+    """A ReceiptScan from receipt text, with on-top tax added as an item."""
+    items = parse_receipt_text(text)
+    total = parse_receipt_total(text)
+    return ReceiptScan(items=items + tax_lines(text, items, total), total=total)
 
 
 def parse_receipt_total(text):
@@ -372,6 +455,4 @@ def scan_receipt(image_path):
     Raises ReceiptScanError when the receipt cannot be scanned at all. A scan
     that runs but finds no priced lines returns a ReceiptScan with no items.
     """
-    text = read_receipt_text(image_path)
-    return ReceiptScan(items=parse_receipt_text(text),
-                       total=parse_receipt_total(text))
+    return build_scan(read_receipt_text(image_path))

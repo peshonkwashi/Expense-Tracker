@@ -203,6 +203,40 @@ class EmailReceiptMatchingTests(unittest.TestCase):
         result = email_receipts.find_receipt_for(mail, 'uber', self.DAY, 50.0, _no_ocr)
         self.assertEqual(result.status, email_receipts.UNREADABLE)
 
+    # A promotion that only mentions the merchant is not "an unreadable receipt"
+    # (the false "Found emails but could not read the items for: KFC" report).
+    @staticmethod
+    def _plain(subject, sender, body):
+        msg = MIMEMultipart()
+        msg['Subject'], msg['From'] = subject, sender
+        msg.attach(MIMEText(body, 'plain'))
+        return msg.as_bytes()
+
+    def test_a_promotion_that_mentions_the_merchant_is_ignored(self):
+        promo = self._plain('Weekend deals near you', 'Deals <news@example.com>',
+                            'Grab a KFC bucket this weekend!')
+        result = email_receipts.find_receipt_for(
+            MultiIMAP([promo]), 'kfc', self.DAY, 161.82, _no_ocr)
+        self.assertEqual(result.status, email_receipts.NOT_FOUND)
+
+    def test_a_merchants_own_promotion_with_prices_is_not_guessed_in(self):
+        promo = self._plain('New Zinger deals this week', 'KFC Zambia <hello@kfc.co.zm>',
+                            'Zinger Burger K 89.00\nStreetwise 2 K 75.00')
+        result = email_receipts.find_receipt_for(
+            MultiIMAP([promo]), 'kfc', self.DAY, 161.82, _no_ocr)
+        self.assertEqual(result.status, email_receipts.NOT_FOUND)
+        self.assertFalse(result.usable)
+
+    def test_a_delivery_apps_receipt_naming_the_restaurant_still_matches(self):
+        # The body search exists for this case: the receipt comes from the
+        # delivery app and names the restaurant only inside the email.
+        receipt = self._plain('Your order receipt', 'Glovo <receipts@glovoapp.com>',
+                              'KFC Cairo Road\nZinger Burger K 89.00\n'
+                              'Streetwise 2 K 72.82\nTotal K 161.82')
+        result = email_receipts.find_receipt_for(
+            MultiIMAP([receipt]), 'kfc', self.DAY, 161.82, _no_ocr)
+        self.assertEqual(result.status, email_receipts.MATCHED)
+
 
 class InboxSweepTests(unittest.TestCase):
     def test_merchant_comes_from_the_sender_or_subject(self):
@@ -211,6 +245,104 @@ class InboxSweepTests(unittest.TestCase):
         unknown = email.message_from_bytes(_html_receipt(
             sender='Weekly Deals <news@example.com>').replace(b'with Uber', b'deals'))
         self.assertEqual(email_receipts.merchant_of(unknown), (None, None))
+
+    # Stripe-style receipt from a merchant not on the known list (phone test,
+    # 2026-11-25: "Your receipt from Anthropic, PBC" was silently skipped).
+    STRIPE_HTML = """<html><body><table>
+    <tr><td>Receipt from Anthropic, PBC</td></tr>
+    <tr><td><span style="font-size:36px">$20.00</span></td></tr>
+    <tr><td>Paid on November 20, 2026 with &bull; 9170</td></tr>
+    <tr><td>Nov 20&ndash;Dec 20, 2026</td></tr>
+    <tr><td>Claude Pro<br><span>Qty 1</span></td><td align="right">$20.00</td></tr>
+    <tr><td>Total</td><td align="right">$20.00</td></tr>
+    <tr><td>Amount paid</td><td align="right">$20.00</td></tr>
+    </table><p>Powered by stripe</p></body></html>"""
+
+    def _stripe_receipt(self, subject='Your receipt from Anthropic, PBC #2653-5179-7080',
+                        sender='Anthropic, PBC <invoice+statements@mail.anthropic.com>',
+                        html=None):
+        msg = MIMEMultipart('alternative')
+        msg['Subject'], msg['From'] = subject, sender
+        msg['Message-ID'] = '<stripe-1@anthropic.com>'
+        msg['Date'] = 'Fri, 20 Nov 2026 21:07:00 +0200'
+        msg.attach(MIMEText(html or self.STRIPE_HTML, 'html'))
+        return msg.as_bytes()
+
+    def test_unlisted_merchant_receipt_is_added(self):
+        converter = fx.Converter(_SettingsConn(), fetch=_rates(USD=0.05))  # K20 per $
+        result = email_receipts.read_new_receipts(
+            MultiIMAP([self._stripe_receipt()]), _no_ocr, converter=converter)
+        [receipt] = result.receipts
+        self.assertEqual(receipt.merchant, 'Anthropic, PBC')
+        # Properly quoted sender names are used as-is too.
+        quoted = self._stripe_receipt(sender='"Anthropic, PBC" <invoice@mail.anthropic.com>',
+                                      subject='Your invoice is ready')
+        [again] = email_receipts.read_new_receipts(
+            MultiIMAP([quoted]), _no_ocr, converter=converter).receipts
+        self.assertEqual(again.merchant, 'Anthropic, PBC')
+        self.assertEqual((receipt.amount, receipt.currency, receipt.original),
+                         (400.0, 'USD', 20.0))
+        self.assertEqual([(i['name'], i['quantity']) for i in receipt.scan.items],
+                         [('Claude Pro', 1)])
+
+    def test_unlisted_sender_without_a_receipt_subject_is_ignored(self):
+        promo = self._stripe_receipt(subject='Black Friday: 50% off everything',
+                                     sender='Deals <news@example.com>')
+        result = email_receipts.read_new_receipts(
+            MultiIMAP([promo]), _no_ocr,
+            converter=fx.Converter(_SettingsConn(), fetch=_rates(USD=0.05)))
+        self.assertEqual(result.receipts, [])
+
+    def test_unlisted_receipt_whose_items_dont_reach_the_total_is_ignored(self):
+        # Without a clean reconciliation it isn't unmistakably a receipt.
+        odd = self.STRIPE_HTML.replace('<td>Total</td><td align="right">$20.00',
+                                       '<td>Total</td><td align="right">$35.00')
+        result = email_receipts.read_new_receipts(
+            MultiIMAP([self._stripe_receipt(html=odd)]), _no_ocr,
+            converter=fx.Converter(_SettingsConn(), fetch=_rates(USD=0.05)))
+        self.assertEqual(result.receipts, [])
+
+    # Carry1st (phone test, 2026-11-25): one purchase sends a payment reminder,
+    # a "Payment Successful" receipt and an order summary, paid "via Airtel
+    # Money Zambia". It was stored as a K1,425 "Airtel" purchase.
+    CARRY1ST_PAID = """<html><body><h2>Payment Successful</h2><p>Hi there,</p>
+    <p>Your payment of <b>ZK475.00</b> is processed successfully.</p>
+    <table><tr><td>Date: <b>18 November 2026</b></td></tr>
+    <tr><td>Method: <b>Airtel Money Zambia</b></td></tr></table>
+    <table><tr><th>Product name</th><th>Subtotal</th></tr>
+    <tr><td>FREE 20 MATCH POINT STRONGBOXES<br>ZK0.00 <span>x1</span></td><td>ZK0.00</td></tr>
+    <tr><td>2,000 CP + 2,000 CP + 20 MATCH POINT STRONGBOXES AS BONUS<br>ZK475.00
+    <span>x1</span></td><td>ZK475.00</td></tr>
+    <tr><td>Fees</td><td>ZK0.00</td></tr><tr><td>Total</td><td>ZK475.00</td></tr>
+    </table></body></html>"""
+
+    def _carry1st(self, subject, html, message_id):
+        msg = MIMEMultipart('alternative')
+        msg['Subject'], msg['From'] = subject, 'Carry1st <noreply@carry1st.com>'
+        msg['Message-ID'] = message_id
+        msg['Date'] = 'Wed, 18 Nov 2026 22:18:16 +0200'
+        msg.attach(MIMEText(html, 'html'))
+        return msg.as_bytes()
+
+    def test_payment_reminder_is_not_a_purchase(self):
+        reminder = self._carry1st(
+            'Forgot Something? Carry1st Purchase: C-810NS7L4 via Airtel Money Zambia',
+            self.CARRY1ST_PAID.replace(
+                'Your payment of <b>ZK475.00</b> is processed successfully.',
+                "We haven't received a payment for your Airtel Money Zambia."),
+            '<reminder@carry1st.com>')
+        result = email_receipts.read_new_receipts(MultiIMAP([reminder]), _no_ocr)
+        self.assertEqual(result.receipts, [])
+
+    def test_merchant_is_the_sender_not_the_payment_method(self):
+        paid = self._carry1st(
+            'Carry1st Purchase: C-810NS7L4 via Airtel Money Zambia',
+            self.CARRY1ST_PAID, '<paid@carry1st.com>')
+        [receipt] = email_receipts.read_new_receipts(MultiIMAP([paid]), _no_ocr).receipts
+        self.assertEqual(receipt.merchant, 'Carry1st')
+        self.assertEqual(receipt.amount, 475.0)
+        self.assertEqual([(i['name'], i['price']) for i in receipt.scan.items],
+                         [('2 000 CP 2 000 CP 20 MATCH POINT STRONGBOXES AS BONUS', 475.0)])
 
     def test_receipt_currency_is_detected(self):
         self.assertEqual(fx.detect_currency('Total $12.99'), 'USD')

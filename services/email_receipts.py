@@ -30,7 +30,7 @@ import database
 from ml import categorization
 from services import fx, imap_fetcher
 from services.ocr import (EMAIL_RECEIPT_MERCHANTS, ReceiptScan, ReceiptScanError,
-                          parse_receipt_text, parse_receipt_total)
+                          build_scan, parse_receipt_text, parse_receipt_total)
 
 MATCH_WINDOW_DAYS = 3
 EMAIL_HASH_PREFIX = 'email-'
@@ -56,8 +56,8 @@ class EmailReceiptResult:
 
 
 def _scan_text(text):
-    items = parse_receipt_text(text)
-    return ReceiptScan(items=items, total=parse_receipt_total(text)) if items else None
+    scan = build_scan(text)  # adds on-top tax lines so items reach the total
+    return scan if scan.items else None
 
 
 def _read_message(msg, scan_file):
@@ -132,35 +132,70 @@ def price_in_local(scan, text, converter):
 
 # --- Pass 1: itemise existing transactions -----------------------------------
 
+def _relevance(msg, keyword):
+    """(from_merchant, receipt_like) for an email the inbox search returned.
+
+    The search matches the merchant anywhere in the body, which is needed for a
+    delivery app's receipt that only names the restaurant inside ("Your Glovo
+    order" ... "KFC"). But the same search also returns promotions, newsletters
+    and ads that merely mention the merchant. `from_merchant`: the merchant is
+    in the sender or subject. `receipt_like`: the subject reads like a receipt
+    (the same words the inbox sweep uses).
+    """
+    name, address, subject = imap_fetcher.sender_and_subject(msg)
+    from_merchant = keyword in categorization.normalise(f'{name} {address} {subject}')
+    subject = (subject or '').lower()
+    receipt_like = any(word in subject for word in imap_fetcher.RECEIPT_SUBJECT_WORDS)
+    return from_merchant, receipt_like
+
+
 def find_receipt_for(mail, keyword, transaction_date, amount, scan_file,
                      days_either_side=MATCH_WINDOW_DAYS, converter=None):
     """Find and read the emailed receipt for one transaction.
 
     A receipt in another currency is converted first and matches within
     fx.FX_TOLERANCE, since the bank converted at its own rate.
+
+    Only plausible receipts count. An email that merely mentions the merchant
+    in its body, with no receipt-style subject, is ignored outright: otherwise a
+    KFC promotion near the purchase date was reported as "found emails but
+    could not read the items". An exact amount match is accepted from the
+    merchant or from any receipt-subject email; the looser fallbacks (the only
+    receipt nearby, or "unreadable") need a receipt-style subject, so a
+    merchant's own promotion with prices in it can't be guessed in either.
     """
     messages = imap_fetcher.find_receipt_messages(
         mail, keyword, transaction_date, days_either_side=days_either_side)
     if not messages:
         return EmailReceiptResult(NOT_FOUND)
 
-    read = []
+    read, unreadable_receipt = [], False
     for msg in messages:
+        from_merchant, receipt_like = _relevance(msg, keyword)
+        if not (from_merchant or receipt_like):
+            continue  # a mention in a newsletter, promotion or ad
         scan, text = _read_message(msg, scan_file)
+        if is_unpaid_notice(msg, text):
+            continue  # a payment reminder, not the receipt for this purchase
         priced = price_in_local(scan, text, converter) if scan else None
         if priced:
-            read.append((priced, msg))
-    if not read:
-        return EmailReceiptResult(UNREADABLE)
+            read.append((priced, msg, receipt_like))
+        elif receipt_like:
+            unreadable_receipt = True
 
-    for priced, msg in read:
+    for priced, msg, _ in read:
         if abs(priced.amount - amount) <= fx.tolerance(amount, priced.converted):
             return EmailReceiptResult(MATCHED, priced.scan, imap_fetcher.message_key(msg))
-    if len(read) == 1:
-        priced, msg = read[0]
+    receipts = [(priced, msg) for priced, msg, receipt_like in read if receipt_like]
+    if len(receipts) == 1:
+        priced, msg = receipts[0]
         return EmailReceiptResult(SOLE_CANDIDATE, priced.scan,
                                   imap_fetcher.message_key(msg))
-    return EmailReceiptResult(AMBIGUOUS)
+    if receipts:
+        return EmailReceiptResult(AMBIGUOUS)
+    if unreadable_receipt:
+        return EmailReceiptResult(UNREADABLE)
+    return EmailReceiptResult(NOT_FOUND)
 
 
 # --- Pass 2: receipts the bank hasn't shown yet ------------------------------
@@ -201,12 +236,39 @@ class SweepResult:
 _FREE_TRIAL = re.compile(r'\b(free\s+trial|trial)\b', re.IGNORECASE)
 
 
+# Sender names that don't identify a merchant ("noreply", "Receipts").
+_GENERIC_SENDER = re.compile(
+    r'^(no-?\s?reply|do-?\s?not-?\s?reply|receipts?|billing|notifications?|'
+    r'support|info|team|orders?|payments?|accounts?)$', re.IGNORECASE)
+
+# An order that was never paid: reminders and abandoned-checkout nudges quote
+# the order total but are not spending ("Forgot something? ... We haven't
+# received a payment").
+_NOT_PAID = re.compile(
+    r"\b(haven'?t|have\s+not|has\s+not|hasn'?t)\s+(yet\s+)?received\s+(a\s+|your\s+|the\s+)?payment"
+    r"|\bawaiting\s+(your\s+)?payment|\bpayment\s+(is\s+)?(pending|failed|declined|unsuccessful)"
+    r"|\bpending\s+payment|\bcomplete\s+(your\s+)?(purchase|payment|order)"
+    r"|\bforgot\s+something|\bstill\s+in\s+your\s+(cart|basket)|\bunpaid\b",
+    re.IGNORECASE)
+
+
+def is_unpaid_notice(msg, text=''):
+    """True for a payment reminder / unpaid-order email, which is not a purchase."""
+    subject = imap_fetcher.sender_and_subject(msg)[2] or ''
+    return bool(_NOT_PAID.search(f'{subject}\n{text or ""}'))
+
+
 def merchant_of(msg):
     """(merchant keyword, display name) for a receipt email, or (None, None).
 
     The sender's name and address and the subject are checked against the
     merchants known to email receipts, so a newsletter from an unknown sender
     is never turned into a transaction.
+
+    The display name prefers the actual sender. A known keyword can come from
+    the payment method in the subject ("Carry1st Purchase ... via Airtel Money
+    Zambia"); naming the purchase after it would file a game purchase as Airtel
+    airtime, so a specific sender name ("Carry1st") wins over the keyword.
     """
     name, address, subject = imap_fetcher.sender_and_subject(msg)
     haystack = categorization.normalise(f'{name} {address} {subject}')
@@ -214,8 +276,45 @@ def merchant_of(msg):
     if not found:
         return None, None
     keyword = max(found, key=len)  # 'uber eats' over 'uber'
-    display = name if keyword in categorization.normalise(name) else keyword.title()
+    if keyword in categorization.normalise(name):
+        display = name
+    elif name and not _GENERIC_SENDER.match(name.strip()):
+        display = name  # the merchant itself sent it; the keyword is incidental
+    else:
+        display = keyword.title()
     return keyword, display[:60]
+
+
+# Subjects that state outright that the email is a receipt or invoice.
+_STRONG_RECEIPT_SUBJECT = re.compile(
+    r'\b(receipt|invoice)\b|\b(order|payment)\s+confirm', re.IGNORECASE)
+# "Your receipt from Anthropic, PBC #2653-5179-7080" -> "Anthropic, PBC"
+_RECEIPT_FROM = re.compile(r'\bfrom\s+(.+?)\s*(?:#|$)', re.IGNORECASE)
+
+
+def unlisted_merchant_receipt(msg, scan):
+    """Display name for a receipt from a merchant not on the known list, or None.
+
+    Many services send receipts through Stripe, Paddle and similar platforms
+    ("Your receipt from Anthropic, PBC"), so a fixed merchant list misses them.
+    Such an email is accepted only when it is unmistakably a receipt: the
+    subject says receipt/invoice/order or payment confirmation AND its items add
+    up exactly to the printed total. A newsletter or promotion can't meet both.
+    """
+    if not scan or not scan.items or scan.total is None:
+        return None
+    if abs(scan.items_total - scan.total) > 0.01:
+        return None
+    name, address, subject = imap_fetcher.sender_and_subject(msg)
+    if not _STRONG_RECEIPT_SUBJECT.search(subject or ''):
+        return None
+    # Sender name first; then the subject's "...receipt from <Merchant> #123"
+    # (an unquoted "Anthropic, PBC <...>" From header loses its name); the
+    # address as a last resort.
+    from_subject = _RECEIPT_FROM.search(subject or '')
+    display = (name or (from_subject.group(1).strip(' ,.-') if from_subject else '')
+               or (address.split('@')[0] if address else ''))
+    return display[:60] or None
 
 
 def read_new_receipts(mail, scan_file, skip_keys=(), days_back=30, converter=None):
@@ -223,6 +322,8 @@ def read_new_receipts(mail, scan_file, skip_keys=(), days_back=30, converter=Non
 
     Receipts in another currency are converted to kwacha; one that can't be
     (no rate available) is listed in `foreign_currency` instead of stored.
+    A sender on the known-merchant list is read as before; any other sender is
+    accepted only for an unmistakable receipt (see unlisted_merchant_receipt).
     """
     result = SweepResult()
     for msg in imap_fetcher.find_recent_receipt_messages(mail, days_back=days_back):
@@ -230,9 +331,16 @@ def read_new_receipts(mail, scan_file, skip_keys=(), days_back=30, converter=Non
         if key in skip_keys:
             continue
         keyword, merchant = merchant_of(msg)
-        if not keyword:
-            continue
+        if not keyword and not _STRONG_RECEIPT_SUBJECT.search(
+                imap_fetcher.sender_and_subject(msg)[2] or ''):
+            continue  # cheap check first: don't read or OCR a likely newsletter
         scan, text = _read_message(msg, scan_file)
+        if is_unpaid_notice(msg, text):
+            continue  # a reminder for an order that wasn't paid: not spending
+        if not keyword:
+            merchant = unlisted_merchant_receipt(msg, scan)
+            if not merchant:
+                continue  # unknown sender and not an unmistakable receipt
         priced = price_in_local(scan, text, converter) if scan else None
         if not (priced and priced.amount > 0):
             subject = imap_fetcher.sender_and_subject(msg)[2]

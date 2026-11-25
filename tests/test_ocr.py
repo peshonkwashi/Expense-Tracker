@@ -71,6 +71,47 @@ class ReceiptTextParsingTests(unittest.TestCase):
         self.assertEqual(ocr.parse_receipt_text(None), [])
 
 
+class ReceiptLayoutAndTaxTests(unittest.TestCase):
+    """Real-world email layouts found in phone testing (2026-11-25)."""
+
+    GOOGLE_PLAY = ('Item Price\n'
+                   'Google AI Pro (5 TB) (Google One) (by Google LLC) US$4.99/month\n'
+                   'Auto-renewing subscription\n'
+                   'Tax: US$0.80\n'
+                   'Total: US$5.79/month\n')
+
+    def test_tax_added_on_top_becomes_an_item_so_items_reach_the_total(self):
+        scan = ocr.build_scan(self.GOOGLE_PLAY)
+        self.assertEqual(scan.total, 5.79)
+        self.assertEqual([(i['name'], i['price']) for i in scan.items],
+                         [('Google AI Pro 5 TB Google One by Google LLC', 4.99),
+                          ('Tax', 0.80)])
+        self.assertEqual(scan.items_total, scan.total)
+
+    def test_vat_inclusive_receipt_does_not_count_the_tax_twice(self):
+        text = 'Bread 25.00\nMilk 40.00\nVAT 16% 8.97\nTotal 65.00'
+        scan = ocr.build_scan(text)
+        self.assertEqual([i['name'] for i in scan.items], ['Bread', 'Milk'])
+        self.assertEqual(scan.items_total, 65.00)
+
+    def test_price_line_takes_its_name_from_the_line_above(self):
+        # Two-column HTML receipts render as "name" then "ZK 475.00".
+        items = ocr.parse_receipt_text('Claude Pro plan\nZK 475.00')
+        self.assertEqual([(i['name'], i['price']) for i in items],
+                         [('Claude Pro plan', 475.0)])
+
+    def test_stripe_style_qty_line_under_the_name_is_read(self):
+        # "Qty" is a non-item word, so "Qty 1 $20.00" used to be thrown away
+        # and the whole receipt read as having no items.
+        items = ocr.parse_receipt_text('Claude Pro\nQty 1 $20.00\nTotal $20.00')
+        self.assertEqual([(i['name'], i['price'], i['quantity']) for i in items],
+                         [('Claude Pro', 20.0, 1)])
+
+    def test_a_currency_marker_alone_is_never_an_item_name(self):
+        self.assertEqual(ocr.parse_receipt_text('ZK 475.00'), [])
+        self.assertEqual(ocr.parse_receipt_text('Total due\nZK 475.00'), [])
+
+
 class ReceiptTotalTests(unittest.TestCase):
     def test_grand_total_is_found(self):
         text = ('Bread 25.00\nMilk 40.00\nSUBTOTAL 65.00\nVAT 10.40\n'
