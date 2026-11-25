@@ -13,6 +13,7 @@ same spirit as the nudge alerts but looking at merchant behaviour rather than
 budget thresholds.
 """
 from collections import defaultdict
+from urllib.parse import urlencode
 
 import config
 import database
@@ -46,7 +47,7 @@ def _month_debits(conn, user_id, month_key):
                                               (user_id, month_key))]
 
 
-def high_frequency_suggestions(rows):
+def high_frequency_suggestions(rows, month_key=None):
     """Rule 1: more than N visits to the same shop this month."""
     groups = defaultdict(lambda: {'visits': 0, 'total': 0.0, 'name': None})
     for row in rows:
@@ -63,6 +64,9 @@ def high_frequency_suggestions(rows):
     suggestions = []
     for group in groups.values():
         if group['visits'] > config.SUGGEST_HIGH_FREQUENCY_VISITS:
+            params = {'q': group['name']}
+            if month_key:
+                params['month'] = month_key
             suggestions.append({
                 'title': f"Frequent trips to {group['name']}",
                 'message': (
@@ -70,11 +74,13 @@ def high_frequency_suggestions(rows):
                     f"month (spending {group['total']:.2f} {config.CURRENCY}). "
                     f"Consolidating into bulk trips could save on transport."),
                 'type': 'info',
+                'action_url': f"/transactions?{urlencode(params)}#txn-list",
+                'action_label': f"View {group['name']} trips",
             })
     return suggestions
 
 
-def concentration_suggestions(rows):
+def concentration_suggestions(rows, month_key=None):
     """Rule 2: one merchant taking over half a discretionary category.
 
     When the dominant merchant is a subscription the advice changes: you cannot
@@ -126,14 +132,21 @@ def concentration_suggestions(rows):
                     f"a subscription, but if you're not using it regularly, "
                     f"downgrading the plan or cancelling is the cleanest saving."),
                 'type': 'warning',
+                'action_url': '#subscriptions',
+                'action_label': 'Review recurring charges',
             })
         else:
+            params = {'category': category}
+            if month_key:
+                params['month'] = month_key
             suggestions.append({
                 'title': f"{category} spending is concentrated",
                 'message': (
                     f"Over half of your {category} spending ({share * 100:.0f}%) "
                     f"goes to {name}. Shopping around could yield savings."),
                 'type': 'warning',
+                'action_url': f"/transactions?{urlencode(params)}#txn-list",
+                'action_label': f'View {category} transactions',
             })
     return suggestions
 
@@ -155,7 +168,9 @@ def subscription_audit_suggestions(conn, user_id, month_key, salary):
         message += f" — about {total / salary * 100:.0f}% of your salary"
     message += ". Review whether you still use all of them."
     return [{'title': 'Review your subscriptions', 'message': message,
-             'type': 'warning'}]
+             'type': 'warning',
+             'action_url': '#subscriptions',
+             'action_label': 'Review recurring charges'}]
 
 
 def generate_suggestions(conn, user_id, month_key, salary=None):
@@ -166,9 +181,9 @@ def generate_suggestions(conn, user_id, month_key, salary=None):
 
     rows = _month_debits(conn, user_id, month_key)
     suggestions = []
-    suggestions += concentration_suggestions(rows)
+    suggestions += concentration_suggestions(rows, month_key=month_key)
     suggestions += subscription_audit_suggestions(conn, user_id, month_key, salary)
-    suggestions += high_frequency_suggestions(rows)
+    suggestions += high_frequency_suggestions(rows, month_key=month_key)
 
     priority = {'warning': 0, 'info': 1}
     suggestions.sort(key=lambda item: priority.get(item['type'], 2))

@@ -39,6 +39,11 @@
         <div class="nudge {{ 'warning' if suggestion.type == 'warning' else 'info' }}">
             <div class="title">{{ suggestion.title }}</div>
             <div>{{ suggestion.message }}</div>
+            {% if suggestion.action_url %}
+            <div style="margin-top:.45rem;">
+                <a class="text-link small" href="{{ suggestion.action_url }}">{{ suggestion.action_label or 'Review' }} &rarr;</a>
+            </div>
+            {% endif %}
         </div>
         {% endfor %}
     </div>
@@ -310,7 +315,7 @@
 </div>
 
 {% if subscriptions.count %}
-<div class="card">
+<div class="card" id="subscriptions">
     <h2>Recurring charges</h2>
     <p class="muted">{{ subscriptions.count }} recurring charge(s) totalling
     <strong>{{ subscriptions.monthly_total|money }} {{ currency }}</strong> a month

@@ -3,9 +3,53 @@
 {% block content %}
 
 <h1>Settings</h1>
-<p class="lede">Model performance, data handling, and your backup.</p>
+<p class="lede">How well the app knows your spending, how your data is handled,
+and your backup.</p>
 
-<div class="grid two">
+{# Plain-language summary for everyday users. The technical metrics behind it
+   (macro F1, MAE: the NFR-02 / NFR-03 evidence) stay available, collapsed,
+   under "Technical details" below. #}
+<div class="card">
+    <h2>How well the app knows your spending</h2>
+    <div class="grid two" style="margin-top:.5rem;">
+        <div>
+            <h3 style="margin-bottom:.2rem;">Sorting your transactions</h3>
+            {% if categorisation and categorisation['f1_score'] is not none %}
+                {# Rounded down, and capped below 100: a test score is never a
+                   promise of perfection. #}
+                {% set score = (categorisation['f1_score'] * 100)|round(0, 'floor')|int %}
+                <p style="margin:.2rem 0;">Puts {% if score >= 99 %}<strong>99 or more in every 100</strong>{% else %}about <strong>{{ score }} in every 100</strong>{% endif %}
+                transactions in the right category when tested on your own history.
+                {% if categorisation['f1_score'] >= target_f1 %}<span class="badge ok">Very good</span>
+                {% else %}<span class="badge warning">Still learning</span>{% endif %}</p>
+                <p class="muted" style="margin:.2rem 0;">Learned from {{ categorisation['sample_count'] }}
+                of your categorised transactions. Fixing a wrong category teaches it straight away.</p>
+            {% else %}
+                <p class="muted" style="margin:.2rem 0;">Still learning. Simple keyword rules sort
+                your transactions until there is enough of your own history to learn from.</p>
+            {% endif %}
+        </div>
+        <div>
+            <h3 style="margin-bottom:.2rem;">Predicting next month's spending</h3>
+            {% if forecasting_metric and forecasting_metric['mae_ratio'] is not none %}
+                {% set off = (forecasting_metric['mae_ratio'] * 100)|round(1) %}
+                <p style="margin:.2rem 0;">When tested on your latest full month, its prediction was
+                within <strong>{{ off }}%</strong> of what you actually spent.
+                {% if forecasting_metric['mae_ratio'] <= max_mae_ratio %}<span class="badge ok">Reliable</span>
+                {% else %}<span class="badge warning">Rough guide for now</span>{% endif %}</p>
+                <p class="muted" style="margin:.2rem 0;">Based on {{ forecasting_metric['sample_count'] }}
+                months of your history. Predictions get steadier as more months build up.</p>
+            {% else %}
+                <p class="muted" style="margin:.2rem 0;">Not ready yet. It needs at least three
+                complete months of your spending before it can check its own predictions.</p>
+            {% endif %}
+        </div>
+    </div>
+</div>
+
+<details class="card tech-details">
+<summary><strong>Technical details</strong> <span class="muted">(model metrics, for evaluation)</span></summary>
+<div class="grid two" style="margin-top:1rem;">
     <div class="card">
         <h2>Categorisation model</h2>
         {% if categorisation %}
@@ -78,6 +122,7 @@
         {% endif %}
     </div>
 </div>
+</details>
 
 <div class="card">
     <h2>Refresh the app's learning</h2>

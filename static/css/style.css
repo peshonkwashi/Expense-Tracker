@@ -283,6 +283,11 @@ button.small, .button.small, select.small { padding: .28rem .55rem; font-size: .
    above the card when the browser jumps to it after a filter is applied. */
 .anchor-target { scroll-margin-top: .75rem; }
 
+/* Collapsed technical model metrics on Settings: the inner cards sit inside
+   a card, so flatten them to avoid a double border/shadow. */
+details.tech-details > summary { cursor: pointer; }
+details.tech-details .card { box-shadow: none; margin-bottom: 0; }
+
 .inline-form { display: inline-flex; gap: .35rem; align-items: center; margin: 0; }
 
 /* Add-category form (Settings): wraps on narrow screens instead of crushing

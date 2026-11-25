@@ -138,27 +138,28 @@ figure below can be traced back to the data it came from.</p>
     </div>
 
     <div class="card">
-        <h2>Forecast accuracy</h2>
+        <h2>How accurate are these estimates?</h2>
         {% if metric %}
-            <p>Last hold-out evaluation: monthly-total absolute error of
+            <p>When we tested our predictions against your latest full month of
+            spending, our total estimate was within
             <strong>{{ metric['mae']|money }} {{ currency }}</strong>
             {% if metric['mae_ratio'] is not none %}
-                ({{ (metric['mae_ratio'] * 100)|round(1) }}% of actual monthly spend
+                ({{ (metric['mae_ratio'] * 100)|round(1) }}% of what you actually spent)
                 {% if metric['mae_ratio'] <= max_mae_ratio %}
-                    <span class="badge ok">within the {{ (max_mae_ratio * 100)|int }}% target</span>
+                    <span class="badge ok">on target</span>
                 {% else %}
-                    <span class="badge warning">above the {{ (max_mae_ratio * 100)|int }}% target</span>
-                {% endif %})
-            {% endif %}
+                    <span class="badge warning">still learning</span>
+                {% endif %}
+            {% endif %}.
             </p>
-            <p class="muted">{{ metric['notes'] }}</p>
-            <p class="muted">Measured by training on every month except the most
-            recent, then predicting that month and comparing against what actually
-            happened.</p>
+            <p class="muted">We check this automatically by hiding your most
+            recent full month, predicting it from earlier months, and comparing
+            the estimate with what really happened. You can view the full
+            breakdown in <a href="{{ url_for('settings') }}">Settings</a>.</p>
         {% else %}
-            <p class="empty">No accuracy evaluation yet. Run one from
-            <a href="{{ url_for('settings') }}">Settings</a> once you have three or
-            more complete months of history.</p>
+            <p class="empty">We need at least three full months of spending
+            history before we can check how close our estimates are. You can
+            check this anytime in <a href="{{ url_for('settings') }}">Settings</a>.</p>
         {% endif %}
     </div>
 </div>

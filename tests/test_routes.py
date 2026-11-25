@@ -116,7 +116,7 @@ class AuthenticationTests(RouteTestCase):
         self.complete_setup()
         self.client.post('/logout')
         for path in ('/', '/transactions', '/budget', '/savings', '/reports',
-                     '/household', '/settings'):
+                     '/settings'):
             with self.subTest(path=path):
                 response = self.client.get(path, follow_redirects=False)
                 self.assertEqual(response.status_code, 302)
@@ -427,7 +427,7 @@ class PageRenderTests(RouteTestCase):
 
     def test_all_pages_render_before_any_data_exists(self):
         for path in ('/', '/transactions', '/budget', '/savings', '/reports',
-                     '/household', '/settings'):
+                     '/settings'):
             with self.subTest(path=path):
                 response = self.client.get(path)
                 self.assertEqual(response.status_code, 200)
@@ -1196,23 +1196,6 @@ class NewFeatureTests(RouteTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn('Emergency fund', response.get_json()['answer'])
 
-    def test_household_leave_removes_the_partner(self):
-        self.client.post('/household', data={
-            'partner_name': 'Alex', 'partner_salary': '5000'}, follow_redirects=True)
-        import database
-        conn = database.get_db_connection()
-        self.assertEqual(
-            conn.execute('SELECT COUNT(*) AS n FROM User').fetchone()['n'], 2)
-        conn.close()
-
-        response = self.client.post('/household/leave', follow_redirects=True)
-        self.assertEqual(response.status_code, 200)
-        self.assertIn(b'Invite your partner', response.data)  # single-user view
-        conn = database.get_db_connection()
-        self.assertEqual(
-            conn.execute('SELECT COUNT(*) AS n FROM User').fetchone()['n'], 1)
-        conn.close()
-
     def test_settings_title_block_is_not_corrupted(self):
         # A copy-paste once jammed the auto-fetcher card into {% block title %},
         # rendering the whole card as the page <title>. Guard against a repeat.
@@ -1220,18 +1203,6 @@ class NewFeatureTests(RouteTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(b'<title>Settings</title>', response.data)
         self.assertEqual(response.data.count(b'<h2>Email receipts</h2>'), 1)
-
-    def test_household_invite_creates_partner_and_settles(self):
-        first = self.client.get('/household')
-        self.assertEqual(first.status_code, 200)
-        self.assertIn(b'Invite your partner', first.data)
-
-        invited = self.client.post('/household', data={
-            'partner_name': 'Alex', 'partner_salary': '5000',
-        }, follow_redirects=True)
-        self.assertEqual(invited.status_code, 200)
-        self.assertIn(b'Household Settlement', invited.data)
-        self.assertIn(b'Alex', invited.data)
 
 
 class DemoFeatureFlagTests(RouteTestCase):
@@ -1244,8 +1215,8 @@ class DemoFeatureFlagTests(RouteTestCase):
     def test_demo_entry_points_present_by_default(self):
         dashboard = self.client.get('/').data
         self.assertIn(b'Financial assistant</h2>', dashboard)
-        self.assertIn(b'Household', dashboard)  # nav link
-        self.assertEqual(self.client.get('/household').status_code, 200)
+        self.assertNotIn(b'Household', dashboard)
+        self.assertEqual(self.client.get('/household').status_code, 404)
         self.assertIn(b'Sync with Bank', self.client.get('/transactions').data)
 
     def test_disabled_hides_ui_and_404s_the_routes(self):
@@ -1255,16 +1226,14 @@ class DemoFeatureFlagTests(RouteTestCase):
         try:
             dashboard = self.client.get('/').data
             self.assertNotIn(b'Financial assistant</h2>', dashboard)
-            self.assertNotIn(b'Household', dashboard)
             self.assertNotIn(b'Sync with Bank',
                              self.client.get('/transactions').data)
             self.assertNotIn(b'Email Receipt Auto-Fetcher',
                              self.client.get('/settings').data)
             for path in ('/sync-bank', '/sync-momo', '/sync/bank/connect',
                          '/sync/momo/connect', '/sync/bank/disconnect', '/ask-assistant',
-                         '/auto-fetch-receipts', '/household/leave'):
+                         '/auto-fetch-receipts'):
                 self.assertEqual(self.client.post(path).status_code, 404, path)
-            self.assertEqual(self.client.get('/household').status_code, 404)
             # The core CSV upload path (FR-01) is never gated.
             self.assertIn(b'Manual CSV Upload',
                           self.client.get('/transactions').data)
@@ -1687,23 +1656,54 @@ class CashEntryQualityOfLifeTests(RouteTestCase):
         self.assertIn(b'Deleted', response.data)
         self.assertNotIn('Minibus fare', self._ids())
 
-    def test_imported_transactions_cannot_be_deleted(self):
+    def _import(self, rows):
+        import database
+        from services import ingestion
+        from tests.helpers import write_csv
+        path = write_csv(('Date', 'Narration', 'Debit', 'Credit'), rows)
+        conn = database.get_db_connection()
+        try:
+            return ingestion.import_statement(conn, database.get_user(conn)['user_id'], path)
+        finally:
+            conn.close()
+            os.unlink(path)
+
+    def test_a_deleted_statement_row_is_restored_by_re_uploading(self):
+        # Any transaction can be deleted (mistakes, bad scans), and nothing is
+        # remembered: re-uploading the statement restores the deleted row and
+        # leaves the rows that were never deleted exactly as they were.
+        rows = [('2026-11-01', 'Statement row', '50.00', ''),
+                ('2026-11-02', 'Shoprite Manda Hill', '120.00', '')]
+        self._import(rows)
+        kept_id = self._ids()['Shoprite Manda Hill']
+        txn_id = self._ids()['Statement row']
+        self.assertIn(f'/transactions/{txn_id}/delete'.encode(),
+                      self.client.get('/transactions').data)
+        response = self.client.post(f'/transactions/{txn_id}/delete', follow_redirects=True)
+        self.assertIn(b'Uploading the same statement again will restore it', response.data)
+        self.assertNotIn('Statement row', self._ids())
+        report = self._import(rows)  # the same statement again
+        self.assertEqual((report['imported'], report['duplicates']), (1, 1))
+        self.assertIn('Statement row', self._ids())
+        self.assertEqual(self._ids()['Shoprite Manda Hill'], kept_id)  # not duplicated
+
+    def test_a_deleted_email_receipt_can_be_read_again(self):
+        # Deleting a wrongly scanned email purchase is not remembered, so the
+        # next inbox scan can re-read the email with the current reader.
         import database
         conn = database.get_db_connection()
         user = database.get_user(conn)
         conn.execute(
             "INSERT INTO Transaction_Record (transaction_date, description, amount, "
             "transaction_type, import_hash, user_id) "
-            "VALUES ('2026-11-01', 'Statement row', 50, 'DEBIT', 'abc123', ?)",
+            "VALUES ('2026-11-19', 'Airtel', 1425, 'DEBIT', 'email-abc123', ?)",
             (user['user_id'],))
         conn.commit()
         conn.close()
-        txn_id = self._ids()['Statement row']
-        self.assertNotIn(f'/transactions/{txn_id}/delete'.encode(),
-                         self.client.get('/transactions').data)
+        txn_id = self._ids()['Airtel']
         response = self.client.post(f'/transactions/{txn_id}/delete', follow_redirects=True)
-        self.assertIn(b'Only cash transactions you added yourself', response.data)
-        self.assertIn('Statement row', self._ids())
+        self.assertIn(b'Scan Inbox will read it again', response.data)
+        self.assertNotIn('Airtel', self._ids())
 
     def test_delete_returns_to_the_same_filtered_list_only(self):
         self._add('Market tomatoes', '30.00')
@@ -1749,6 +1749,32 @@ class FiveImprovementsTests(RouteTestCase):
         self.assertIn(b'Shoprite Cairo Road', response.data)
         self.assertIn(b'245.50 ZMW) under Groceries.', response.data)
         self.assertIn(b'id="csv-upload-loading"', response.data)
+
+    def test_transactions_pagination_defaults_to_15_and_supports_per_page(self):
+        from datetime import date
+        import database
+        conn = database.get_db_connection()
+        user = database.get_user(conn)
+        cat_id = database.category_id_for(conn, 'Groceries')
+        today = date.today().isoformat()
+        for i in range(20):
+            conn.execute(
+                "INSERT INTO Transaction_Record (transaction_date, description, amount, "
+                "transaction_type, category_id, category_source, user_id) "
+                "VALUES (?, ?, ?, 'DEBIT', ?, 'rule', ?)",
+                (today, f'Shoprite Item {i}', 50.0 + i, cat_id, user['user_id']))
+        conn.commit()
+        conn.close()
+
+        # Default page size is 15 (2 pages for 20 transactions).
+        page1 = self.client.get('/transactions').data.decode('utf-8')
+        self.assertIn('1\u201315 of 20', page1)
+        self.assertIn('Page 1 of 2', page1)
+
+        # User can switch to 10 per page.
+        ten = self.client.get('/transactions?per_page=10&page=2').data.decode('utf-8')
+        self.assertIn('11\u201320 of 20', ten)
+        self.assertIn('Page 2 of 2', ten)
 
     def test_search_transactions_filters_by_merchant_and_export(self):
         from datetime import date
@@ -1911,7 +1937,8 @@ class FiveImprovementsTests(RouteTestCase):
         page = self.client.get('/transactions?q=%25').data   # q = "%"
         self.assertIn(b'Shoprite 50% off', page)
         self.assertNotIn(b'Pick n Pay', page)
-        self.assertIn(b'1 shown', page)
+        # Exactly one match (count label wording from the per-page selector).
+        self.assertIn('Showing 1–1 of 1'.encode(), page)
 
     def test_cash_income_is_filed_as_income(self):
         from datetime import date

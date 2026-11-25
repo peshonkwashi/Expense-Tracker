@@ -599,11 +599,17 @@ def transactions():
         count_query = query.replace('SELECT t.*, c.category_name, c.category_type', 'SELECT COUNT(*)')
         total_transactions = conn.execute(count_query, params).fetchone()[0]
         
-        # Pagination params
-        page = request.args.get('page', 1, type=int)
-        per_page = 50
+        # Pagination params (15 by default so mobile card-lists stay easy to scroll;
+        # users can pick 10, 15, 25 or 50 from the filter bar).
+        allowed_per_page = (10, 15, 25, 50)
+        per_page = request.args.get('per_page', 15, type=int)
+        if per_page not in allowed_per_page:
+            per_page = 15
+        total_pages = max(1, (total_transactions + per_page - 1) // per_page) if total_transactions else 0
+        page = request.args.get('page', 1, type=int) or 1
+        page = max(1, min(page, total_pages)) if total_pages else 1
         offset = (page - 1) * per_page
-        
+
         query += ' ORDER BY t.transaction_date DESC, t.transaction_id DESC LIMIT ? OFFSET ?'
         params.extend([per_page, offset])
 
@@ -612,8 +618,6 @@ def transactions():
         subscriptions.detect_subscriptions(conn, user['user_id'], persist=True)
 
         rows = conn.execute(query, params).fetchall()
-        
-        total_pages = (total_transactions + per_page - 1) // per_page
         
         # Load items for transactions
         items_by_txn = {}
@@ -638,6 +642,8 @@ def transactions():
                                metric=metric, target_f1=config.TARGET_F1,
                                items_by_txn=items_by_txn,
                                page=page, total_pages=total_pages,
+                               per_page=per_page,
+                               total_transactions=total_transactions,
                                **_sync_context(conn))
     finally:
         conn.close()
@@ -809,11 +815,14 @@ def add_transaction():
 @app.route('/transactions/<int:transaction_id>/delete', methods=('POST',))
 @security.login_required
 def delete_transaction(transaction_id):
-    """Delete a cash transaction the user added by hand (and its receipt items).
+    """Delete any transaction (and its receipt items), e.g. a mistaken entry or
+    a wrongly scanned receipt.
 
-    Only manual entries can be deleted. A row from a statement, a sync or an
-    email receipt would simply come back on the next import, so those are
-    corrected (recategorised) rather than deleted.
+    Nothing about the deleted row is remembered, so deleting is always
+    reversible from its source: re-uploading the statement restores a statement
+    row, and the next Scan Inbox re-reads an email receipt with the current
+    reader (the fix for a bad scan). Remembering deletions would make
+    delete-and-reupload return nothing, losing the rows that were right.
     """
     conn = get_db_connection()
     try:
@@ -824,17 +833,22 @@ def delete_transaction(transaction_id):
             (transaction_id, user['user_id'])).fetchone()
         if txn is None:
             abort(404)
-        if not (txn['import_hash'] or '').startswith('manual-'):
-            flash('Only cash transactions you added yourself can be deleted. '
-                  'Correct the category of an imported one instead.', 'error')
-            return redirect(url_for('transactions'))
+        source = txn['import_hash'] or ''
         conn.execute('DELETE FROM Receipt_Item WHERE transaction_id = ?', (transaction_id,))
         conn.execute('DELETE FROM Transaction_Record WHERE transaction_id = ?',
                      (transaction_id,))
-        conn.commit()
+        conn.commit()  # one commit: the row and its items go together (NFR-06)
         forecasting.reset_forecast_cache()
+        note = ''
+        if source.startswith('email-'):
+            note = (' If that email is a genuine receipt, the next Scan Inbox '
+                    'will read it again.')
+        elif source.startswith('sync-'):
+            note = ''
+        elif source and not source.startswith('manual-'):
+            note = ' Uploading the same statement again will restore it.'
         flash(f'Deleted "{txn["description"]}" ({float(txn["amount"]):,.2f} '
-              f'{config.CURRENCY}).', 'success')
+              f'{config.CURRENCY}).{note}', 'success')
         # Back to the same filtered/paged list, if it was this site's.
         back = security.safe_next(_same_site_path(request.referrer))
         return redirect(back or url_for('transactions'))
@@ -1207,160 +1221,6 @@ def reports():
                   if selected else None)
         return render_template('reports.html', user=user, months=months,
                                selected=selected, report=report)
-    finally:
-        conn.close()
-
-
-# --- Household Mock --------------------------------------------------------
-
-@app.route('/household', methods=['GET', 'POST'])
-@security.login_required
-def household():
-    _demo_only()
-    conn = get_db_connection()
-    try:
-        user = database.get_user(conn)
-        
-        # Handle "Invite Partner" mock action
-        if request.method == 'POST':
-            partner_name = request.form.get('partner_name', 'Alex')
-            partner_salary = request.form.get('partner_salary', 5000)
-            
-            # Check if partner exists
-            partner = conn.execute('SELECT * FROM User WHERE user_id != ?', (user['user_id'],)).fetchone()
-            if not partner:
-                conn.execute(
-                    'INSERT INTO User (full_name, salary_amount, salary_day) VALUES (?, ?, ?)',
-                    (partner_name, partner_salary, user['salary_day'])
-                )
-                conn.commit()
-                partner = conn.execute('SELECT * FROM User WHERE user_id != ?', (user['user_id'],)).fetchone()
-                
-                # Generate some mock transactions for the partner
-                import random
-                from datetime import date
-                today = date.today()
-                month_prefix = today.strftime('%Y-%m')
-                essential_cat = conn.execute("SELECT category_id FROM Category WHERE category_type = 'ESSENTIAL'").fetchone()[0]
-                discretionary_cat = conn.execute("SELECT category_id FROM Category WHERE category_type = 'DISCRETIONARY'").fetchone()[0]
-                
-                # 10 mock transactions for partner
-                for _ in range(10):
-                    day = str(random.randint(1, 28)).zfill(2)
-                    amt = round(random.uniform(20.0, 300.0), 2)
-                    cat = random.choice([essential_cat, discretionary_cat])
-                    desc = f"Mock Partner Exp {day}"
-                    conn.execute(
-                        "INSERT INTO Transaction_Record (transaction_date, description, amount, transaction_type, user_id, category_id) "
-                        "VALUES (?, ?, ?, 'DEBIT', ?, ?)",
-                        (f"{month_prefix}-{day}", desc, amt, partner['user_id'], cat)
-                    )
-                conn.commit()
-                flash(f"{partner_name} has accepted your household invitation!", "success")
-                return redirect(url_for('household'))
-        
-        # Load partner data if exists
-        partner = conn.execute('SELECT * FROM User WHERE user_id != ?', (user['user_id'],)).fetchone()
-        stats = None
-        breakdown = None
-        if partner:
-            # Calculate who owes who based on ESSENTIAL spending this month
-            from datetime import date
-            month_str = date.today().strftime('%Y-%m')
-            
-            def get_essential_spend(uid):
-                row = conn.execute(
-                    "SELECT SUM(t.amount) as total FROM Transaction_Record t "
-                    "JOIN Category c ON t.category_id = c.category_id "
-                    "WHERE t.user_id = ? AND t.transaction_type = 'DEBIT' AND c.category_type = 'ESSENTIAL' "
-                    "AND strftime('%Y-%m', t.transaction_date) = ?",
-                    (uid, month_str)
-                ).fetchone()
-                return row['total'] or 0.0
-
-            user_spend = get_essential_spend(user['user_id'])
-            partner_spend = get_essential_spend(partner['user_id'])
-            total_spend = user_spend + partner_spend
-            fair_share = total_spend / 2
-            
-            owes = 0
-            ower = ""
-            if user_spend > partner_spend:
-                owes = user_spend - fair_share
-                ower = partner['full_name']
-                verb = "owes"
-                owee = "you"
-            else:
-                owes = partner_spend - fair_share
-                ower = "You"
-                verb = "owe"
-                owee = partner['full_name']
-
-            stats = {
-                'user_spend': user_spend,
-                'partner_spend': partner_spend,
-                'total': total_spend,
-                'fair_share': fair_share,
-                'ower': ower,
-                'verb': verb,
-                'owee': owee,
-                'owes_amount': owes
-            }
-            
-            # Fetch category breakdown for the table
-            breakdown_query = """
-                SELECT c.category_name, 
-                       SUM(CASE WHEN t.user_id = ? THEN t.amount ELSE 0 END) as user_spent,
-                       SUM(CASE WHEN t.user_id = ? THEN t.amount ELSE 0 END) as partner_spent,
-                       SUM(t.amount) as total_spent
-                FROM Transaction_Record t
-                JOIN Category c ON t.category_id = c.category_id
-                WHERE t.transaction_type = 'DEBIT' AND c.category_type = 'ESSENTIAL'
-                AND strftime('%Y-%m', t.transaction_date) = ?
-                GROUP BY c.category_name
-                ORDER BY total_spent DESC
-            """
-            breakdown = conn.execute(breakdown_query, (user['user_id'], partner['user_id'], month_str)).fetchall()
-
-        return render_template('household.html', user=user, partner=partner, stats=stats, breakdown=breakdown)
-    finally:
-        conn.close()
-
-
-@app.route('/household/leave', methods=['POST'])
-@security.login_required
-def leave_household():
-    """Dissolve the household: remove the mock partner and all of their data,
-    returning the app to its single-user state so the demo can be reset and run
-    again."""
-    _demo_only()
-    conn = get_db_connection()
-    try:
-        user = database.get_user(conn)
-        partner = conn.execute('SELECT * FROM User WHERE user_id != ?',
-                               (user['user_id'],)).fetchone()
-        if not partner:
-            flash("You are not in a household.", "info")
-            return redirect(url_for('household'))
-
-        # Remove the partner's data in FK order (receipt items -> transactions ->
-        # the partner profile). Only the partner is touched; the primary user's
-        # data is never affected.
-        conn.execute(
-            'DELETE FROM Receipt_Item WHERE transaction_id IN '
-            '(SELECT transaction_id FROM Transaction_Record WHERE user_id = ?)',
-            (partner['user_id'],))
-        conn.execute('DELETE FROM Transaction_Record WHERE user_id = ?',
-                     (partner['user_id'],))
-        conn.execute('DELETE FROM SavingsGoal WHERE user_id = ?',
-                     (partner['user_id'],))
-        conn.execute('DELETE FROM BudgetRecommendation WHERE user_id = ?',
-                     (partner['user_id'],))
-        conn.execute('DELETE FROM User WHERE user_id = ?', (partner['user_id'],))
-        conn.commit()
-        flash(f"{partner['full_name']} has left the household — their profile and "
-              f"transactions were removed.", "info")
-        return redirect(url_for('household'))
     finally:
         conn.close()
 
