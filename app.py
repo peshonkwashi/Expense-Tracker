@@ -84,7 +84,73 @@ def login():
                 return redirect(destination or url_for('dashboard'))
             security.record_failed_login(client)
             flash('Incorrect password.', 'error')
-        return render_template('login.html')
+        from services import webauthn
+        return render_template('login.html',
+                               has_biometrics=webauthn.has_credentials(conn))
+    finally:
+        conn.close()
+
+
+@app.route('/login/biometric/options', methods=('POST',))
+def biometric_login_options():
+    """Issue a single-use WebAuthn challenge for biometric sign-in."""
+    from flask import jsonify
+    from services import webauthn
+    conn = get_db_connection()
+    try:
+        if not security.password_is_set(conn):
+            return jsonify({'error': 'Account setup is not complete.'}), 400
+        client = request.remote_addr or 'local'
+        wait = security.login_lockout_remaining(client)
+        if wait:
+            return jsonify({'error': f'Too many incorrect attempts. Try again in {wait} seconds.'}), 429
+        creds = webauthn.list_credentials(conn)
+        if not creds:
+            return jsonify({'error': 'No biometric device is enrolled yet.'}), 400
+        challenge = webauthn.new_challenge()
+        session['webauthn_login_challenge'] = challenge
+        return jsonify({
+            'challenge': challenge,
+            'rpId': webauthn.rp_id_from_origin(request.host_url),
+            'allowCredentials': [c['id'] for c in creds],
+        })
+    finally:
+        conn.close()
+
+
+@app.route('/login/biometric/verify', methods=('POST',))
+def biometric_login_verify():
+    """Verify a signed WebAuthn assertion and start an authenticated session."""
+    from flask import jsonify
+    from services import webauthn
+    conn = get_db_connection()
+    try:
+        client = request.remote_addr or 'local'
+        wait = security.login_lockout_remaining(client)
+        if wait:
+            return jsonify({'error': f'Too many incorrect attempts. Try again in {wait} seconds.'}), 429
+        expected_challenge = session.pop('webauthn_login_challenge', None)
+        if not expected_challenge:
+            return jsonify({'error': 'Biometric challenge expired. Please try again.'}), 400
+        payload = request.get_json(silent=True) or {}
+        try:
+            webauthn.verify_assertion(
+                conn, payload, expected_challenge, request.host_url.rstrip('/'))
+        except webauthn.WebAuthnError as exc:
+            security.record_failed_login(client)
+            # The technical reason goes to the log; the user gets plain words.
+            app.logger.info('Biometric sign-in rejected: %s', exc)
+            if str(exc).startswith('Unknown biometric credential'):
+                message = ("This device's biometric sign-in was removed. Unlock "
+                           "with your password, then turn it back on in Settings.")
+            else:
+                message = ("Biometric unlock didn't work this time. Unlock with "
+                           "your password instead.")
+            return jsonify({'error': message}), 401
+        security.reset_login_attempts(client)
+        security.start_session(conn)
+        destination = security.safe_next(payload.get('next'))
+        return jsonify({'ok': True, 'redirect': destination or url_for('dashboard')})
     finally:
         conn.close()
 
@@ -221,8 +287,9 @@ def require_setup():
     # The PWA service worker and offline page are public infrastructure: a
     # browser fetches /sw.js with no session, and /offline must render even when
     # unauthenticated, so neither is redirected to setup.
-    if request.endpoint in {'setup', 'login', 'reset_password', 'static',
-                            'service_worker', 'offline', None}:
+    if request.endpoint in {'setup', 'login', 'reset_password',
+                            'biometric_login_options', 'biometric_login_verify',
+                            'static', 'service_worker', 'offline', None}:
         return None
     conn = get_db_connection()
     try:
@@ -1348,10 +1415,13 @@ def auto_fetch_receipts():
             # Pass 2: receipts for purchases the bank hasn't shown yet.
             try:
                 sweep = email_receipts.read_new_receipts(
-                    mail, scan_receipt, skip_keys=used_messages, converter=converter)
+                    mail, scan_receipt, skip_keys=used_messages, converter=converter,
+                    trusted=email_receipts.trusted_senders(conn))
             except Exception as error:  # an odd mailbox must not 500 the scan
                 app.logger.warning('Email receipt sweep failed: %s', error)
             stored = email_receipts.add_receipts(conn, user['user_id'], sweep.receipts)
+            # Replaced on every scan: lists only what this scan couldn't place.
+            email_receipts.remember_skipped(conn, sweep.skipped_senders)
         finally:
             try:
                 mail.logout()
@@ -1397,8 +1467,14 @@ def auto_fetch_receipts():
                   f"{', '.join(sweep.foreign_currency)}. Scan again when you're "
                   f"online, or they will appear when your bank statement is "
                   f"uploaded.", 'warning')
+        if sweep.skipped_senders:
+            names = ', '.join(s['name'] for s in sweep.skipped_senders)
+            flash(f"Skipped possible receipt(s) from sender(s) the app doesn't "
+                  f"recognise: {names}. If they are genuine, choose Trust under "
+                  "Settings → Email receipts and scan again.", 'info')
         if not (itemised or review or ambiguous or unreadable or stored['added']
-                or sweep.foreign_currency or sweep.free_trials):
+                or sweep.foreign_currency or sweep.free_trials
+                or sweep.skipped_senders):
             flash('No new receipt emails were found in the last 30 days.', 'info')
     finally:
         conn.close()
@@ -1440,10 +1516,58 @@ def settings():
             per_category_mae_ratio=_extract_per_category_mae_ratio(f_metric),
             target_f1=config.TARGET_F1, max_mae_ratio=config.MAX_MAE_RATIO,
             db_path=config.DATABASE_PATH, ocr_status=ocr_status(),
+            biometric_credentials=_webauthn().list_credentials(conn),
             imap_email=(database.get_setting(conn, IMAP_EMAIL_SETTING)
-                        or os.environ.get('IMAP_EMAIL', '')))
+                        or os.environ.get('IMAP_EMAIL', '')),
+            trusted_senders=_email_receipts().trusted_senders(conn),
+            skipped_senders=_email_receipts().skipped_senders(conn))
     finally:
         conn.close()
+
+
+def _email_receipts():
+    from services import email_receipts
+    return email_receipts
+
+
+def _webauthn():
+    from services import webauthn
+    return webauthn
+
+
+@app.route('/settings/email-senders/trust', methods=('POST',))
+@security.login_required
+def trust_email_sender():
+    """Always read receipts from this sender (the user's merchant-list addition)."""
+    _demo_only()
+    conn = get_db_connection()
+    try:
+        name = request.form.get('name', '')
+        if _email_receipts().trust_sender(conn, request.form.get('domain'), name):
+            conn.commit()
+            flash(f"Receipts from {name or request.form.get('domain')} will be "
+                  "read on your next inbox scan.", 'success')
+        else:
+            flash("That doesn't look like an email domain (for example "
+                  "carry1st.com).", 'error')
+    finally:
+        conn.close()
+    return redirect(url_for('settings') + '#email-receipts')
+
+
+@app.route('/settings/email-senders/remove', methods=('POST',))
+@security.login_required
+def untrust_email_sender():
+    _demo_only()
+    conn = get_db_connection()
+    try:
+        _email_receipts().untrust_sender(conn, request.form.get('domain'))
+        conn.commit()
+        flash('Sender removed. Its emails are now judged like any unknown '
+              'sender\'s.', 'info')
+    finally:
+        conn.close()
+    return redirect(url_for('settings') + '#email-receipts')
 
 
 def _retrain_and_evaluate(conn, user_id):
@@ -1670,6 +1794,95 @@ def change_password():
         flash('Your password has been updated. Any other device using the app '
               'will need to sign in again.', 'success')
         return back
+    finally:
+        conn.close()
+
+
+@app.route('/settings/biometrics/options', methods=('POST',))
+@security.login_required
+def biometric_register_options():
+    """Issue a single-use WebAuthn registration challenge for this device.
+
+    Enrolling a biometric creates a way in that skips the password, so it asks
+    for the current password first (as editing the profile does). Otherwise
+    anyone who found the app unlocked could enrol their own fingerprint or
+    Windows Hello PIN and get back in later. Wrong guesses count towards the
+    sign-in lockout.
+    """
+    from flask import jsonify
+    from services import webauthn
+    conn = get_db_connection()
+    try:
+        client = request.remote_addr or 'local'
+        wait = security.login_lockout_remaining(client)
+        if wait:
+            return jsonify({'error': f'Too many incorrect attempts. Try again in '
+                                     f'{wait} seconds.'}), 429
+        payload = request.get_json(silent=True) or {}
+        if not security.verify_password(conn, payload.get('password')):
+            security.record_failed_login(client)
+            return jsonify({'error': 'That password is incorrect. Enter your '
+                                     'current password to turn on biometric unlock.'}), 403
+        security.reset_login_attempts(client)
+        user = database.get_user(conn)
+        challenge = webauthn.new_challenge()
+        session['webauthn_reg_challenge'] = challenge
+        rp_id = webauthn.rp_id_from_origin(request.host_url)
+        creds = webauthn.list_credentials(conn)
+        return jsonify({
+            'challenge': challenge,
+            'rp': {'name': 'Salary-Linked Expense Tracker', 'id': rp_id},
+            'user': {
+                'id': webauthn.b64u_encode(str(user['user_id']).encode('utf-8')),
+                'name': user['full_name'],
+                'displayName': user['full_name'],
+            },
+            'excludeCredentials': [c['id'] for c in creds],
+        })
+    finally:
+        conn.close()
+
+
+@app.route('/settings/biometrics/register', methods=('POST',))
+@security.login_required
+def biometric_register_finish():
+    """Verify and store a newly enrolled biometric public key."""
+    from flask import jsonify
+    from services import webauthn
+    expected_challenge = session.pop('webauthn_reg_challenge', None)
+    if not expected_challenge:
+        return jsonify({'error': 'Registration challenge expired. Try again.'}), 400
+    payload = request.get_json(silent=True) or {}
+    conn = get_db_connection()
+    try:
+        try:
+            record = webauthn.verify_and_register(
+                conn, payload, expected_challenge, request.host_url.rstrip('/'),
+                label=payload.get('label') or 'This device')
+        except webauthn.WebAuthnError as exc:
+            app.logger.info('Biometric enrolment rejected: %s', exc)
+            return jsonify({'error': "This device couldn't be set up for biometric "
+                                     "unlock. Try again, or keep using your "
+                                     "password."}), 400
+        flash(f"Biometric unlock enabled for {record['label']}.", 'success')
+        return jsonify({'ok': True, 'label': record['label']})
+    finally:
+        conn.close()
+
+
+@app.route('/settings/biometrics/remove', methods=('POST',))
+@security.login_required
+def biometric_remove():
+    """Remove an enrolled biometric device."""
+    from services import webauthn
+    cred_id = (request.form.get('credential_id') or '').strip()
+    conn = get_db_connection()
+    try:
+        if webauthn.remove_credential(conn, cred_id):
+            flash('Biometric device removed.', 'info')
+        else:
+            flash('That biometric device was not found.', 'warning')
+        return redirect(url_for('settings'))
     finally:
         conn.close()
 

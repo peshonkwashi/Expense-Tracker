@@ -4,14 +4,32 @@
 {% block content %}
 <div class="card">
     <h1>Welcome back</h1>
-    <p class="lede">Enter your password to unlock your financial data. Everything
-    stays on this device.</p>
+    <p class="lede">Unlock to see your financial data. Everything stays on this
+    device.</p>
+
+    {% if has_biometrics %}
+    {# The main way in once this device supports it. biometrics.js reveals the
+       block; without support (or JavaScript) only the password form shows. #}
+    <div id="biometric-login-block" hidden>
+        <button type="button" id="biometric-login-btn" class="biometric-primary"
+                data-csrf="{{ csrf_token() }}"
+                data-next="{{ request.args.get('next', '') }}">
+            Unlock with Face ID / fingerprint
+        </button>
+        <p id="biometric-login-status" class="muted" style="margin-top:.65rem;"
+           aria-live="polite" hidden></p>
+        <div class="or-divider"><span>or use your password</span></div>
+    </div>
+    {% endif %}
 
     <form method="POST">
 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
         <div class="field">
             <label for="password">Password</label>
-            <input type="password" id="password" name="password" required autofocus
+            {# No autofocus when biometrics are set up: on a phone it pops the
+               keyboard up over the biometric button. #}
+            <input type="password" id="password" name="password" required
+                   {% if not has_biometrics %}autofocus{% endif %}
                    autocomplete="current-password" data-password-field>
         </div>
         <label class="show-password">
@@ -23,6 +41,9 @@
             <a class="text-link" href="{{ url_for('reset_password') }}">Forgot your password?</a>
         </div>
     </form>
+    {% if has_biometrics %}
+    <script src="{{ url_for('static', filename='js/biometrics.js') }}" defer></script>
+    {% endif %}
 
     <p class="muted" style="margin-top:1rem;">
         You are signed out automatically after {{ session_timeout }} minutes of inactivity.

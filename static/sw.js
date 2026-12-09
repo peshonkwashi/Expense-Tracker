@@ -13,7 +13,7 @@
  */
 'use strict';
 
-var CACHE_NAME = 'expense-tracker-shell-v9';
+var CACHE_NAME = 'expense-tracker-shell-v11';
 var OFFLINE_URL = '/offline';
 
 var PRECACHE_ASSETS = [
@@ -22,6 +22,7 @@ var PRECACHE_ASSETS = [
     '/static/js/chart.umd.js',
     '/static/js/charts.js',
     '/static/js/pwa.js',
+    '/static/js/biometrics.js',
     '/static/manifest.json',
     '/static/icons/icon.svg',
     '/static/icons/icon-192.png',

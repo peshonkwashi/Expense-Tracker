@@ -285,13 +285,82 @@ class InboxSweepTests(unittest.TestCase):
         self.assertEqual([(i['name'], i['quantity']) for i in receipt.scan.items],
                          [('Claude Pro', 1)])
 
-    def test_unlisted_sender_without_a_receipt_subject_is_ignored(self):
+    def test_unlisted_promotion_is_ignored(self):
+        # A real promotion: priced offers, but no reconciled total and nothing
+        # saying anything was paid. Not added, and not even worth reporting.
+        promo_html = ('<html><body><h1>Black Friday: 50% off everything</h1>'
+                      '<table><tr><td>Wireless earbuds</td><td>$25.00</td></tr>'
+                      '<tr><td>Phone case</td><td>$9.99</td></tr></table>'
+                      '<p>Shop now before it ends!</p></body></html>')
         promo = self._stripe_receipt(subject='Black Friday: 50% off everything',
-                                     sender='Deals <news@example.com>')
+                                     sender='Deals <news@example.com>', html=promo_html)
         result = email_receipts.read_new_receipts(
             MultiIMAP([promo]), _no_ocr,
             converter=fx.Converter(_SettingsConn(), fetch=_rates(USD=0.05)))
         self.assertEqual(result.receipts, [])
+        self.assertEqual(result.skipped_senders, [])
+
+    # --- unknown merchants (Carry1st-style) and trusted senders --------------
+
+    def test_unknown_sender_with_paid_wording_in_the_body_is_added(self):
+        # Carry1st isn't on the merchant list and its subject says neither
+        # "receipt" nor "invoice"; "processed successfully" + a reconciled total
+        # is what identifies it as a paid purchase.
+        paid = self._carry1st('Payment Successful', self.CARRY1ST_PAID,
+                              '<paid@carry1st.com>')
+        [receipt] = email_receipts.read_new_receipts(MultiIMAP([paid]), _no_ocr).receipts
+        self.assertEqual((receipt.merchant, receipt.amount), ('Carry1st', 475.0))
+
+    def test_gmail_purchases_tab_counts_as_a_receipt_signal(self):
+        html = ('<html><body><table><tr><td>Desk lamp</td><td>K 250.00</td></tr>'
+                '<tr><td>Total</td><td>K 250.00</td></tr></table></body></html>')
+        msg = _html_receipt(html, sender='Lumen Store <hello@lumenstore.co.zm>',
+                            message_id='<lamp@lumen>')
+        msg = msg.replace(b'Your Tuesday trip with Uber', b'Your Lumen order')
+        gmail = PurchasesIMAP(subject_hits=[], purchases_hits=[msg])
+        [receipt] = email_receipts.read_new_receipts(gmail, _no_ocr).receipts
+        self.assertEqual((receipt.merchant, receipt.amount), ('Lumen Store', 250.0))
+        # Without Gmail's Purchases label the same email is a near miss instead.
+        result = email_receipts.read_new_receipts(MultiIMAP([msg]), _no_ocr)
+        self.assertEqual(result.receipts, [])
+        self.assertEqual(result.skipped_senders,
+                         [{'domain': 'lumenstore.co.zm', 'name': 'Lumen Store'}])
+
+    def test_a_trusted_sender_is_read_like_a_known_shop(self):
+        html = ('<html><body><table><tr><td>Desk lamp</td><td>K 250.00</td></tr>'
+                '<tr><td>Total</td><td>K 250.00</td></tr></table></body></html>')
+        msg = _html_receipt(html, sender='Lumen Store <hello@lumenstore.co.zm>',
+                            message_id='<lamp@lumen>').replace(
+                                b'Your Tuesday trip with Uber', b'Your Lumen order')
+        result = email_receipts.read_new_receipts(
+            MultiIMAP([msg]), _no_ocr,
+            trusted=[{'domain': 'lumenstore.co.zm', 'name': 'Lumen Store'}])
+        [receipt] = result.receipts
+        self.assertEqual(receipt.merchant, 'Lumen Store')
+        self.assertEqual(result.skipped_senders, [])
+
+    def test_trusting_a_sender_saves_it_and_clears_it_from_skipped(self):
+        conn = _SettingsConn()
+        email_receipts.remember_skipped(
+            conn, [{'domain': 'carry1st.com', 'name': 'Carry1st'}])
+        self.assertTrue(email_receipts.trust_sender(conn, 'Carry1st.com', 'Carry1st'))
+        self.assertEqual(email_receipts.trusted_senders(conn),
+                         [{'domain': 'carry1st.com', 'name': 'Carry1st'}])
+        self.assertEqual(email_receipts.skipped_senders(conn), [])
+        self.assertFalse(email_receipts.trust_sender(conn, 'not a domain'))
+        email_receipts.untrust_sender(conn, 'carry1st.com')
+        self.assertEqual(email_receipts.trusted_senders(conn), [])
+
+    def test_sender_domain_keeps_country_second_level_domains(self):
+        self.assertEqual(imap_fetcher.sender_domain('noreply@mail.carry1st.com'), 'carry1st.com')
+        self.assertEqual(imap_fetcher.sender_domain('hello@kfc.co.zm'), 'kfc.co.zm')
+        self.assertEqual(imap_fetcher.sender_domain('a@b.shop.kfc.co.zm'), 'kfc.co.zm')
+
+    def test_trusting_accepts_a_pasted_address_or_web_address(self):
+        from services.email_receipts import _as_domain
+        self.assertEqual(_as_domain('receipts@mail.carry1st.com'), 'carry1st.com')
+        self.assertEqual(_as_domain('https://www.carry1st.com/orders?x=1'), 'carry1st.com')
+        self.assertEqual(_as_domain('KFC.co.zm'), 'kfc.co.zm')
 
     def test_unlisted_receipt_whose_items_dont_reach_the_total_is_ignored(self):
         # Without a clean reconciliation it isn't unmistakably a receipt.

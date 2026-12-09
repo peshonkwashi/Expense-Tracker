@@ -263,16 +263,35 @@ def find_recent_receipt_messages(mail, days_back=30, limit=40):
     subject_any = 'OR ' * (len(words) - 1) + ' '.join(f'SUBJECT "{w}"' for w in words)
     mail.select('INBOX', readonly=True)
     ids = _search_ids(mail, f'(SINCE "{_imap_date(since)}" {subject_any})')
+    purchases_tab = set()
     if is_gmail(mail):
-        ids |= _search_ids(mail, 'X-GM-RAW',
-                           f'"category:purchases newer_than:{int(days_back)}d"')
+        purchases_tab = _search_ids(mail, 'X-GM-RAW',
+                                    f'"category:purchases newer_than:{int(days_back)}d"')
+        ids |= purchases_tab
     messages = []
     # Message sequence numbers rise with arrival, so the largest are newest.
     for email_id in sorted(ids, key=int, reverse=True)[:limit]:
         msg = _fetch_message(mail, email_id)
         if msg is not None:
+            # Gmail filed it as a purchase: a receipt signal for unknown senders.
+            msg.from_purchases_tab = email_id in purchases_tab
             messages.append(msg)
     return messages
+
+
+def sender_domain(address):
+    """The sender's organisation domain: 'noreply@mail.carry1st.com' -> 'carry1st.com'.
+
+    Keeps three labels for country second-level domains ('kfc.co.zm'), so a
+    trusted sender isn't widened to everyone under '.co.zm'.
+    """
+    host = (address or '').rpartition('@')[2].strip().lower().rstrip('.')
+    labels = [label for label in host.split('.') if label]
+    if len(labels) < 2:
+        return host
+    keep = 3 if (len(labels) >= 3 and labels[-2] in
+                 ('co', 'com', 'org', 'net', 'ac', 'gov', 'edu')) else 2
+    return '.'.join(labels[-keep:])
 
 
 def _header_text(msg, name):

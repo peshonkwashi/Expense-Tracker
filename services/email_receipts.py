@@ -87,6 +87,20 @@ def _read_message(msg, scan_file):
     return (scan, body) if scan and scan.items else (None, body)
 
 
+def _read_body(msg):
+    """Like _read_message, but the email body only: never OCRs an attachment.
+
+    Used for unknown senders without a receipt-style subject, so checking
+    whether a possible receipt is genuine stays cheap.
+    """
+    texts = imap_fetcher.body_texts(msg)
+    for text in texts:
+        scan = _scan_text(text)
+        if scan:
+            return scan, text
+    return None, '\n'.join(texts)
+
+
 def scan_message(msg, scan_file):
     """Read one email as a receipt; returns a ReceiptScan with items, or None."""
     return _read_message(msg, scan_file)[0]
@@ -228,6 +242,9 @@ class SweepResult:
     foreign_currency: list = field(default_factory=list)
     unreadable: list = field(default_factory=list)
     free_trials: list = field(default_factory=list)
+    # Possible receipts from unknown senders that weren't accepted, as
+    # {'domain', 'name'} (one per domain) so the user can choose to trust them.
+    skipped_senders: list = field(default_factory=list)
 
 
 # A trial or a K0.00 sign-up is not spending: it is reported, not stored, so it
@@ -291,56 +308,176 @@ _STRONG_RECEIPT_SUBJECT = re.compile(
 # "Your receipt from Anthropic, PBC #2653-5179-7080" -> "Anthropic, PBC"
 _RECEIPT_FROM = re.compile(r'\bfrom\s+(.+?)\s*(?:#|$)', re.IGNORECASE)
 
+# Wording that says the payment went through, in the subject OR the body:
+# "Your payment of ZK475.00 is processed successfully" (Carry1st), "Amount
+# paid", "Thank you for your order", "Order confirmed", "Purchased on".
+_PAID_SIGNAL = re.compile(
+    r'\bpayment\s+(?:was\s+|has\s+been\s+|is\s+)?(?:successful|received|confirmed|complete[d]?|processed)'
+    r'|\bprocessed\s+successfully|\bpaid\s+successfully|\bamount\s+paid|\bpaid\s+on\b'
+    r'|\bthank(?:s|\s+you)\s+for\s+(?:your\s+)?(?:order|purchase|payment)'
+    r'|\border\s+(?:is\s+|has\s+been\s+)?confirmed|\border\s+confirmation|\bpurchased\s+on\b'
+    r'|\b(?:receipt|invoice)\b',
+    re.IGNORECASE)
 
-def unlisted_merchant_receipt(msg, scan):
+
+def _display_name(msg):
+    """Best merchant name for an email: sender name, else the subject's
+    "...receipt from <Merchant>", else the address."""
+    name, address, subject = imap_fetcher.sender_and_subject(msg)
+    if name and not _GENERIC_SENDER.match(name.strip()):
+        return name[:60]
+    # An unquoted "Anthropic, PBC <...>" From header loses its name.
+    from_subject = _RECEIPT_FROM.search(subject or '')
+    if from_subject:
+        return from_subject.group(1).strip(' ,.-')[:60]
+    return (name or imap_fetcher.sender_domain(address) or address)[:60]
+
+
+def _reconciles(scan):
+    """Items that add up exactly to a printed total."""
+    return bool(scan and scan.items and scan.total is not None
+                and abs(scan.items_total - scan.total) <= 0.01)
+
+
+def unlisted_merchant_receipt(msg, scan, text=''):
     """Display name for a receipt from a merchant not on the known list, or None.
 
-    Many services send receipts through Stripe, Paddle and similar platforms
-    ("Your receipt from Anthropic, PBC"), so a fixed merchant list misses them.
-    Such an email is accepted only when it is unmistakably a receipt: the
-    subject says receipt/invoice/order or payment confirmation AND its items add
-    up exactly to the printed total. A newsletter or promotion can't meet both.
+    A fixed merchant list can't know every shop ("Your receipt from Anthropic,
+    PBC" via Stripe; Carry1st's "Your payment of ZK475.00 is processed
+    successfully"). Such an email is accepted when it reads as a completed
+    purchase: its items add up exactly to the printed total AND something says
+    it was paid: a receipt/invoice/confirmation subject, payment wording in
+    the subject or body, or Gmail having filed it under Purchases. A newsletter
+    or promotion has no reconciled total; an unpaid reminder is rejected before
+    this is reached.
     """
-    if not scan or not scan.items or scan.total is None:
+    if not _reconciles(scan):
         return None
-    if abs(scan.items_total - scan.total) > 0.01:
+    subject = imap_fetcher.sender_and_subject(msg)[2] or ''
+    if not (_STRONG_RECEIPT_SUBJECT.search(subject)
+            or getattr(msg, 'from_purchases_tab', False)
+            or _PAID_SIGNAL.search(f'{subject}\n{text or ""}')):
         return None
-    name, address, subject = imap_fetcher.sender_and_subject(msg)
-    if not _STRONG_RECEIPT_SUBJECT.search(subject or ''):
-        return None
-    # Sender name first; then the subject's "...receipt from <Merchant> #123"
-    # (an unquoted "Anthropic, PBC <...>" From header loses its name); the
-    # address as a last resort.
-    from_subject = _RECEIPT_FROM.search(subject or '')
-    display = (name or (from_subject.group(1).strip(' ,.-') if from_subject else '')
-               or (address.split('@')[0] if address else ''))
-    return display[:60] or None
+    return _display_name(msg) or None
 
 
-def read_new_receipts(mail, scan_file, skip_keys=(), days_back=30, converter=None):
+# --- Trusted senders (the user's own additions to the merchant list) ---------
+
+TRUSTED_SENDERS_SETTING = 'email_trusted_senders'
+SKIPPED_SENDERS_SETTING = 'email_skipped_senders'
+_DOMAIN = re.compile(r'^[a-z0-9-]+(\.[a-z0-9-]+)+$')
+
+
+def _load(conn, key):
+    import json
+    try:
+        value = json.loads(database.get_setting(conn, key) or '[]')
+    except ValueError:
+        return []
+    return [s for s in value if isinstance(s, dict) and _DOMAIN.match(s.get('domain', ''))]
+
+
+def _save(conn, key, senders):
+    import json
+    database.set_setting(conn, key, json.dumps(senders))
+
+
+def trusted_senders(conn):
+    """[{'domain', 'name'}] the user chose to always read receipts from."""
+    return _load(conn, TRUSTED_SENDERS_SETTING)
+
+
+def skipped_senders(conn):
+    """Possible-receipt senders the last scan skipped, for the user to trust."""
+    return _load(conn, SKIPPED_SENDERS_SETTING)
+
+
+def trust_sender(conn, domain, name=''):
+    """Add a sender domain to the trusted list. Returns False if invalid.
+
+    Accepts what people paste as well as a bare domain: an address
+    ('receipts@mail.carry1st.com') or a web address ('https://carry1st.com/')
+    is reduced to the sender's organisation domain ('carry1st.com').
+    """
+    domain = _as_domain(domain)
+    if not _DOMAIN.match(domain):
+        return False
+    name = (name or '').strip()[:60] or domain
+    senders = [s for s in trusted_senders(conn) if s['domain'] != domain]
+    senders.append({'domain': domain, 'name': name})
+    _save(conn, TRUSTED_SENDERS_SETTING, sorted(senders, key=lambda s: s['name'].lower()))
+    _save(conn, SKIPPED_SENDERS_SETTING,
+          [s for s in skipped_senders(conn) if s['domain'] != domain])
+    return True
+
+
+def _as_domain(text):
+    text = (text or '').strip().lower()
+    text = re.sub(r'^[a-z][a-z0-9+.-]*://', '', text)   # https://
+    text = text.split('/', 1)[0].split('?', 1)[0]        # path, query
+    if '@' not in text:
+        text = 'x@' + text
+    return imap_fetcher.sender_domain(text)
+
+
+def untrust_sender(conn, domain):
+    domain = (domain or '').strip().lower()
+    _save(conn, TRUSTED_SENDERS_SETTING,
+          [s for s in trusted_senders(conn) if s['domain'] != domain])
+
+
+def remember_skipped(conn, senders):
+    """Replace the last scan's skipped-sender list (minus any now trusted)."""
+    trusted = {s['domain'] for s in trusted_senders(conn)}
+    _save(conn, SKIPPED_SENDERS_SETTING,
+          [s for s in senders if s['domain'] not in trusted])
+
+
+def read_new_receipts(mail, scan_file, skip_keys=(), days_back=30, converter=None,
+                      trusted=()):
     """Read the recent receipt emails not already used to itemise something.
 
     Receipts in another currency are converted to kwacha; one that can't be
     (no rate available) is listed in `foreign_currency` instead of stored.
-    A sender on the known-merchant list is read as before; any other sender is
-    accepted only for an unmistakable receipt (see unlisted_merchant_receipt).
+
+    Senders are handled in three tiers:
+      * on the known-merchant list, or trusted by the user (`trusted`, a list
+        of {'domain', 'name'}): read as receipts;
+      * anyone else: accepted when the email reads as a completed purchase
+        (see unlisted_merchant_receipt);
+      * anyone else that looked like it might be a receipt but wasn't accepted
+        is reported in `skipped_senders`, so the user can trust that sender.
     """
-    result = SweepResult()
+    trusted = {s['domain']: s.get('name') or s['domain'] for s in (trusted or ())}
+    result, skipped = SweepResult(), {}
     for msg in imap_fetcher.find_recent_receipt_messages(mail, days_back=days_back):
         key = imap_fetcher.message_key(msg)
         if key in skip_keys:
             continue
         keyword, merchant = merchant_of(msg)
-        if not keyword and not _STRONG_RECEIPT_SUBJECT.search(
-                imap_fetcher.sender_and_subject(msg)[2] or ''):
-            continue  # cheap check first: don't read or OCR a likely newsletter
-        scan, text = _read_message(msg, scan_file)
+        subject = imap_fetcher.sender_and_subject(msg)[2] or ''
+        domain = imap_fetcher.sender_domain(imap_fetcher.sender_and_subject(msg)[1])
+        if not keyword and domain in trusted:
+            keyword, merchant = domain, _display_name(msg) or trusted[domain]
+        strong = bool(_STRONG_RECEIPT_SUBJECT.search(subject)
+                      or getattr(msg, 'from_purchases_tab', False))
+        # Attachments are OCR'd only for known/trusted senders or a clearly
+        # receipt-like email; anything else is judged on its body (cheap).
+        scan, text = (_read_message(msg, scan_file) if (keyword or strong)
+                      else _read_body(msg))
         if is_unpaid_notice(msg, text):
             continue  # a reminder for an order that wasn't paid: not spending
         if not keyword:
-            merchant = unlisted_merchant_receipt(msg, scan)
+            merchant = unlisted_merchant_receipt(msg, scan, text)
             if not merchant:
-                continue  # unknown sender and not an unmistakable receipt
+                # A near miss (priced, with a total or payment wording) is
+                # reported so the user can trust the sender; a newsletter with
+                # no prices is dropped silently.
+                if domain and scan and scan.items and (
+                        scan.total is not None or _PAID_SIGNAL.search(f'{subject}\n{text}')):
+                    skipped.setdefault(domain, {'domain': domain,
+                                                'name': _display_name(msg) or domain})
+                continue
         priced = price_in_local(scan, text, converter) if scan else None
         if not (priced and priced.amount > 0):
             subject = imap_fetcher.sender_and_subject(msg)[2]
@@ -354,6 +491,7 @@ def read_new_receipts(mail, scan_file, skip_keys=(), days_back=30, converter=Non
         result.receipts.append(NewReceipt(
             key, imap_fetcher.message_date(msg), merchant, priced.amount,
             priced.scan, priced.currency, priced.original, priced.rate))
+    result.skipped_senders = sorted(skipped.values(), key=lambda s: s['name'].lower())
     return result
 
 

@@ -1940,6 +1940,20 @@ class FiveImprovementsTests(RouteTestCase):
         # Exactly one match (count label wording from the per-page selector).
         self.assertIn('Showing 1–1 of 1'.encode(), page)
 
+    def test_email_senders_can_be_trusted_and_removed(self):
+        if not config.DEMO_FEATURES:
+            self.skipTest('email receipts are a demo feature')
+        response = self.client.post('/settings/email-senders/trust', data={
+            'domain': 'carry1st.com', 'name': 'Carry1st'}, follow_redirects=True)
+        self.assertIn(b'Receipts from Carry1st will be read', response.data)
+        self.assertIn(b'Senders you trust (1)', response.data)
+        bad = self.client.post('/settings/email-senders/trust', data={
+            'domain': 'javascript:alert(1)'}, follow_redirects=True)
+        self.assertIn(b"doesn&#39;t look like an email domain", bad.data)
+        removed = self.client.post('/settings/email-senders/remove', data={
+            'domain': 'carry1st.com'}, follow_redirects=True)
+        self.assertIn(b'Senders you trust (0)', removed.data)
+
     def test_cash_income_is_filed_as_income(self):
         from datetime import date
         response = self.client.post('/transactions/add', data={

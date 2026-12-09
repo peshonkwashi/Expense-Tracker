@@ -49,3 +49,6 @@ docs/uat_results.xlsx
 
 # TLS certificates and private keys (mkcert, for phone HTTPS) - never commit
 *.pem
+
+# Submission / export archives - may bundle private files (e.g. uat_results.xlsx)
+*.zip

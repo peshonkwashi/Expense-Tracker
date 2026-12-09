@@ -27,7 +27,7 @@ A layered testing strategy was adopted, matching the system's five-layer
 architecture so that each layer could be verified independently. Four
 complementary types of testing were applied:
 
-- **Automated testing** — a suite of 353 unit, integration and end-to-end tests
+- **Automated testing** — a suite of 384 unit, integration and end-to-end tests
   exercising the data, machine-learning, service and presentation layers,
   providing repeatable regression evidence.
 - **Machine-learning verification** — quantitative measurement of the two learning
@@ -332,22 +332,23 @@ run):
 ## 7. Automated regression suite
 
 Final run on 2026-11-19, after every fix in §8 and the post-UAT features in
-§7.1–§7.3, using full test discovery (`python -m unittest discover -s tests -t .`)
+§7.1–§7.4, using full test discovery (`python -m unittest discover -s tests -t .`)
 in the project virtual-env. (The previous run, on 2026-11-18 before those
 features, was 240 / 240.)
 
 | Suite | Tests | Covers | Result |
 |-------|:-----:|--------|:------:|
-| `tests/test_routes.py` | 137 | Pages, auth, security controls, PWA, demo features. Includes `test_nfr01_core_pages_render_within_three_seconds`, the 6 security regression tests (D6–D9), 3 timer tests (lockout expiry, idle sign-out after 10 minutes, the idle timer refreshing on activity), the offline-mode indicator (D15 diagnostic), and the post-UAT features (§7.1): password reset and change, profile editing, email-receipt import and statement merging, the theme setting, and the §7.2 features (cash entry, search, goal editing, per-category MAE, backup and restore, cash withdrawals), with regression tests for D16–D25 | PASS |
+| `tests/test_routes.py` | 138 | Pages, auth, security controls, PWA, demo features. Includes `test_nfr01_core_pages_render_within_three_seconds`, the 6 security regression tests (D6–D9), 3 timer tests (lockout expiry, idle sign-out after 10 minutes, the idle timer refreshing on activity), the offline-mode indicator (D15 diagnostic), and the post-UAT features (§7.1): password reset and change, profile editing, email-receipt import and statement merging, the theme setting, and the §7.2 features (cash entry, search, goal editing, per-category MAE, backup and restore, cash withdrawals), with regression tests for D16–D25 | PASS |
 | `tests/test_ml.py` | 43 | Categoriser training/evaluation, forecasting, subscriptions | PASS |
 | `tests/test_ingestion.py` | 42 | CSV parsing, validation, deduplication, atomic import (NFR-06), salary detection across a promotion | PASS |
 | `tests/test_services.py` | 35 | Budget recommendations, nudges, savings, reports | PASS |
-| `tests/test_ocr.py` | 23 | Receipt OCR (real Tesseract, images and PDFs) | PASS |
+| `tests/test_ocr.py` | 28 | Receipt OCR (real Tesseract, images and PDFs) | PASS |
 | `tests/test_insights.py` | 17 | Smart Suggestions rules | PASS |
 | `tests/test_end_to_end.py` | 9 | Statement → dashboard integration — incl. the NFR-02 and NFR-03 target tests | PASS |
-| `tests/test_imap.py` | 26 | Email receipts, network-free: read-only mailbox access, body and attachment parsing, receipt-to-transaction matching, inbox sweep (including the Gmail Purchases tab), free-trial detection, currency detection and conversion | PASS |
+| `tests/test_imap.py` | 40 | Email receipts, network-free: read-only mailbox access, body and attachment parsing, receipt-to-transaction matching, inbox sweep (including the Gmail Purchases tab), free-trial detection, currency detection and conversion | PASS |
 | `tests/test_assistant.py` | 21 | On-device assistant: question parsing into intent, category, merchant, wallet and period, including follow-up questions; answers for what-if, cut-back, receipt-item and wallet questions | PASS |
-| **Total** | **353** | | **353 / 353 PASS** (exit 0, 0 skipped) |
+| `tests/test_webauthn.py` | 11 | Biometric unlock: enrolment, sign-in, and every rejection path (wrong password, tampered signature, replayed challenge, no biometric verification, another site, counter going backwards); the ECDSA verifier against the RFC 6979 reference vectors | PASS |
+| **Total** | **384** | | **384 / 384 PASS** (exit 0, 0 skipped) |
 
 ### Live end-to-end functional run — PC, mobile and spec-only build
 
@@ -498,6 +499,21 @@ automated suite; the live journeys in §7 were not repeated.
 | **Deleting a cash entry** | Cash entries the user added can be deleted (with a confirmation); statement, sync and email rows cannot, since they would return on the next import; after deleting, the user returns to the same filtered list, and only ever within the app | 4 | PASS |
 | **Logging cash quickly** | After adding a cash transaction the page returns to the form with a note of what was added; a dashboard shortcut opens the form; common cash purchases are recognised by rule (minibus, bus, cab as Transport; market produce, mealie meal, kapenta, bread, milk as Groceries, without catching "Chicken Inn" or "business lunch") | 2 | PASS |
 | **Chat privacy** | The assistant conversation kept for the browser tab is cleared on sign-out and on the sign-in screen, so it is not visible after an automatic sign-out | 1 | PASS |
+
+### 7.4 Biometric unlock and trusted email senders (2026-12-09)
+
+| Feature | What was tested | Tests | Result |
+|---------|-----------------|:-----:|:------:|
+| **Biometric unlock** (fingerprint, Face ID, Windows Hello) using WebAuthn passkeys | Turning it on needs the current password, since it creates a way in that skips the password, and wrong guesses count towards the lockout. Sign-in accepts only a fresh, single-use challenge, signed for this site, with the user verified by the device. Rejected: a tampered signature, a replayed challenge, presence without verification, a signature made for another site, and a counter that goes backwards (a cloned authenticator). The signature check is written in standard-library Python (NFR-05: no extra package, nothing sent anywhere) and passes the published RFC 6979 P-256 reference signatures | 11 | PASS |
+| **Trusted email senders** (demo build) | Receipts from unknown senders are added only when the items add up to the printed total and the email says it was paid (or Gmail filed it under Purchases); near misses are listed so the user can trust the sender; a pasted address or web address is reduced to the sender's domain | 7 | PASS |
+
+**Limitations recorded for Chapter 9.** (1) Browsers allow passkeys only on a
+named host, not on a raw IP address, so biometric unlock works on the PC
+(`localhost`) and on Android over USB, but not on a phone reaching the PC by
+its Wi-Fi address (`https://192.168.x.x`); the app explains this instead of
+failing. (2) Trust is by the sender's domain, and an email's From address can
+be forged; Gmail's spoofing checks catch most forgeries, but a forged receipt
+from a trusted domain could still add a transaction.
 
 ### NFR-05 — nothing transmitted off the device
 

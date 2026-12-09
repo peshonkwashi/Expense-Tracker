@@ -286,7 +286,22 @@ button.small, .button.small, select.small { padding: .28rem .55rem; font-size: .
 /* Collapsed technical model metrics on Settings: the inner cards sit inside
    a card, so flatten them to avoid a double border/shadow. */
 details.tech-details > summary { cursor: pointer; }
+
 details.tech-details .card { box-shadow: none; margin-bottom: 0; }
+
+/* Biometric unlock as the main sign-in option, with the password below. */
+.biometric-primary { width: 100%; min-height: 48px; font-size: 1rem; }
+.or-divider { display: flex; align-items: center; gap: .75rem; margin: 1.1rem 0 .9rem;
+              color: var(--ink-soft); font-size: .85rem; }
+.or-divider::before, .or-divider::after { content: ''; flex: 1; border-top: 1px solid var(--line); }
+
+/* Trusted / skipped email senders (Settings → Email receipts). */
+.sender-list { list-style: none; padding: 0; margin: .4rem 0 0; }
+.sender-list li { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center;
+                  justify-content: space-between; padding: .45rem 0;
+                  border-bottom: 1px dashed var(--line); }
+.sender-list li:last-child { border-bottom: none; }
+.sender-list form { margin: 0; }
 
 .inline-form { display: inline-flex; gap: .35rem; align-items: center; margin: 0; }
 

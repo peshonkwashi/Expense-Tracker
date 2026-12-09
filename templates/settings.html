@@ -307,6 +307,47 @@ and your backup.</p>
     </form>
 </div>
 
+<div class="card" id="biometrics">
+    <h2>Biometric unlock</h2>
+    <p class="muted" id="biometric-status" aria-live="polite">Checking whether this device supports Face ID, fingerprint or Windows Hello…</p>
+    {% if biometric_credentials %}
+    <table class="kv" style="font-size:.9rem; margin-bottom:.85rem;">
+        {% for cred in biometric_credentials %}
+        <tr>
+            <td>
+                <strong>{{ cred.label }}</strong>
+                <span class="muted" style="display:block; font-size:.8rem;">
+                    Added {{ cred.created_at }}{% if cred.last_used %} · Last used {{ cred.last_used }}{% endif %}
+                </span>
+            </td>
+            <td class="num">
+                <form method="POST" action="{{ url_for('biometric_remove') }}" style="margin:0; display:inline;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+                    <input type="hidden" name="credential_id" value="{{ cred.id }}"/>
+                    <button type="submit" class="secondary small">Remove</button>
+                </form>
+            </td>
+        </tr>
+        {% endfor %}
+    </table>
+    {% endif %}
+    {# Shown by biometrics.js once this device is known to support it. The
+       current password is required: enrolling creates a way in that skips it. #}
+    <div id="biometric-enroll" hidden>
+        <div class="field" style="max-width:22rem;">
+            <label for="biometric-password">Current password</label>
+            <input type="password" id="biometric-password" autocomplete="current-password"
+                   data-password-field>
+            <p class="hint">Needed once, to confirm it's you before this device can
+            unlock the app on its own.</p>
+        </div>
+        <button type="button" id="biometric-register-btn" data-csrf="{{ csrf_token() }}">
+            Enable biometric unlock on this device
+        </button>
+    </div>
+    <script src="{{ url_for('static', filename='js/biometrics.js') }}" defer></script>
+</div>
+
 <div class="card">
     <h2>Change password</h2>
     <p class="muted">Update the password that unlocks the app. Any other device
@@ -380,6 +421,57 @@ and your backup.</p>
         </div>
         <button type="submit">Scan inbox for receipts</button>
     </form>
+
+    {# The user's additions to the known-merchant list. Receipts from unknown
+       senders are still added when they clearly read as a paid purchase; these
+       cover the rest (services/email_receipts.py). #}
+    {% if skipped_senders %}
+    <div class="notice" style="margin-top:1rem;">
+        <strong>Possible receipts the last scan skipped</strong>
+        <p class="muted" style="margin:.3rem 0 .6rem;">These senders aren't on the
+        app's list of shops, and their emails didn't clearly read as a paid
+        purchase. If they are genuine receipts, trust the sender and scan again.</p>
+        <ul class="sender-list">
+        {% for s in skipped_senders %}
+            <li>
+                <span><strong>{{ s.name }}</strong> <span class="muted">{{ s.domain }}</span></span>
+                <form method="POST" action="{{ url_for('trust_email_sender') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+                    <input type="hidden" name="domain" value="{{ s.domain }}">
+                    <input type="hidden" name="name" value="{{ s.name }}">
+                    <button type="submit" class="secondary small">Trust</button>
+                </form>
+            </li>
+        {% endfor %}
+        </ul>
+    </div>
+    {% endif %}
+
+    <details class="explain" style="margin-top:1rem;" {% if trusted_senders %}open{% endif %}>
+        <summary>Senders you trust ({{ trusted_senders|length }})</summary>
+        {% if trusted_senders %}
+        <ul class="sender-list">
+        {% for s in trusted_senders %}
+            <li>
+                <span><strong>{{ s.name }}</strong> <span class="muted">{{ s.domain }}</span></span>
+                <form method="POST" action="{{ url_for('untrust_email_sender') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+                    <input type="hidden" name="domain" value="{{ s.domain }}">
+                    <button type="submit" class="secondary small">Remove</button>
+                </form>
+            </li>
+        {% endfor %}
+        </ul>
+        {% else %}
+        <p>None yet. Most shops are recognised automatically.</p>
+        {% endif %}
+        <form method="POST" action="{{ url_for('trust_email_sender') }}" class="category-form" style="margin-top:.6rem;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+            <input type="text" name="domain" placeholder="Sender domain, e.g. carry1st.com"
+                   aria-label="Sender domain to trust" autocomplete="off" inputmode="url" required>
+            <button type="submit" class="secondary small">Trust sender</button>
+        </form>
+    </details>
 </div>
 {% endif %}
 
